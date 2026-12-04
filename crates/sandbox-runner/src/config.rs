@@ -1,0 +1,99 @@
+//! Runner configuration (resolved once at startup).
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::{Result, SandboxError};
+
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// Root for per-session state, default `$XDG_RUNTIME_DIR/zellij-gw`.
+    pub state_root: PathBuf,
+    /// Host zellij binary (bind-mounted read-only into the sandbox).
+    pub zellij_bin: PathBuf,
+    /// Host `zelcage-sandbox-init` binary.
+    pub init_bin: PathBuf,
+    /// Host path of the compiled `zellij-bridge-plugin.wasm`.
+    pub plugin_wasm: PathBuf,
+    /// Shell used for panes, path *inside* the sandbox.
+    pub shell: PathBuf,
+    /// systemd slice for session scopes.
+    pub slice: String,
+    /// Workspaces must canonicalize to a descendant of one of these roots.
+    pub allowed_workspace_roots: Vec<PathBuf>,
+    /// Host paths that must never be exposed (checked against workspaces).
+    pub denied_paths: Vec<PathBuf>,
+    pub systemd_run: PathBuf,
+    pub systemctl: PathBuf,
+    pub bwrap: PathBuf,
+    /// Bound on sandbox startup (spawn → READY).
+    pub spawn_timeout: Duration,
+    /// Bound on each zellij CLI call.
+    pub ctl_timeout: Duration,
+    /// Max concurrent zellij CLI child processes across all sessions (fairness, FIFO).
+    pub ctl_concurrency: usize,
+    /// Tie sandbox lifetime to the gateway process (`bwrap --die-with-parent`).
+    pub die_with_parent: bool,
+}
+
+impl RunnerConfig {
+    /// Builds a config from conventional locations. Runs at startup only
+    /// (blocking `PATH` lookup is acceptable here).
+    pub fn discover(plugin_wasm: PathBuf, init_bin: PathBuf) -> Result<Self> {
+        let runtime = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| SandboxError::Config("XDG_RUNTIME_DIR is not set".into()))?;
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let find = |name: &str| {
+            which(name).ok_or_else(|| SandboxError::Config(format!("`{name}` not found in PATH")))
+        };
+        let denied_paths = home
+            .iter()
+            .flat_map(|h| {
+                [
+                    ".ssh",
+                    ".aws",
+                    ".gnupg",
+                    ".kube",
+                    ".docker",
+                    ".config/gcloud",
+                    ".netrc",
+                ]
+                .into_iter()
+                .map(|p| h.join(p))
+            })
+            .collect();
+        Ok(Self {
+            state_root: runtime.join("zellij-gw"),
+            zellij_bin: find("zellij")?,
+            init_bin,
+            plugin_wasm,
+            shell: PathBuf::from("/bin/bash"),
+            slice: "zelcage.slice".into(),
+            allowed_workspace_roots: home.into_iter().chain([PathBuf::from("/tmp")]).collect(),
+            denied_paths,
+            systemd_run: find("systemd-run")?,
+            systemctl: find("systemctl")?,
+            bwrap: find("bwrap")?,
+            spawn_timeout: Duration::from_secs(15),
+            ctl_timeout: Duration::from_secs(10),
+            ctl_concurrency: 32,
+            die_with_parent: true,
+        })
+    }
+}
+
+/// Minimal `which(1)`: O(|PATH|).
+pub fn which(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}

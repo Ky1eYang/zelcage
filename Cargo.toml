@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# internal
+protocol = { path = "crates/protocol", default-features = false }
+
+# serde / schema
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+schemars = "1.2.3"
+
+# errors / logging
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+# async
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "signal"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+
+# system
+landlock = "0.4.8"
+rustix = { version = "1.1.6", features = ["process", "fs"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+regex = "1.13.2"
+
+# gateway (Phase 3 adds: rmcp 3.12, sqlx 0.9 sqlite)
+axum = { version = "0.8.9", features = ["ws"] }
+
+# pty
+portable-pty = "0.9.0"
+
+# render (Phase 2 adds: cosmic-text 0.19, tiny-skia 0.12)
+vt100 = "0.18.1"
+
+# wasm plugin
+zellij-tile = "0.46.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+large_futures = "warn"
+dbg_macro = "deny"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
+lto = true

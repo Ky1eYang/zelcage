@@ -1,0 +1,22 @@
+[package]
+name = "protocol"
+description = "Shared DTOs and JSON Schemas for gateway, bridge plugin and web frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["schema"]
+# JSON Schema generation (gateway / MCP). The wasm plugin builds without it to stay small.
+schema = ["dep:schemars"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true

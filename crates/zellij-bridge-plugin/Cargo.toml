@@ -1,0 +1,41 @@
+[package]
+name = "zellij-bridge-plugin"
+description = "Headless zellij plugin exposing topology and focus-free writes over `zellij pipe`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zellij-bridge-plugin"
+path = "src/main.rs"
+
+[dependencies]
+protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The zellij host ABI only exists on wasm; host builds compile the pure logic for tests.
+[target.'cfg(target_family = "wasm")'.dependencies]
+zellij-tile.workspace = true
+
+[lints.rust]
+# `register_plugin!` expands to `#[no_mangle]` exports.
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+large_futures = "warn"
+dbg_macro = "deny"
+todo = "warn"
