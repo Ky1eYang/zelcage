@@ -3,14 +3,16 @@
 //! Every call: bounded by a global FIFO [`Semaphore`] (fairness across
 //! sessions), a hard timeout, and a stdout cap (O(1) memory per call).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::bridge::{BridgeResponse, ScrollbackRequest, WriteRequest, op};
 use protocol::{PaneId, SessionId};
-use serde::Serialize;
-use tokio::process::Command;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::Semaphore;
 
 use crate::paths::{PLUGIN_ALIAS, SessionPaths};
@@ -19,6 +21,8 @@ use crate::{Result, SandboxError};
 
 /// Max stdout accepted from a single CLI call (2000 lines * wide panes + JSON).
 const STDOUT_CAP: u64 = 8 * 1024 * 1024;
+/// Hard cap on a single JSON line from `zellij subscribe` (O(1) memory).
+const SUBSCRIBE_LINE_CAP: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ZellijCtl {
@@ -135,5 +139,139 @@ impl ZellijCtl {
         cmd.arg("action").args(args);
         let out = self.run(cmd, None).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Opens a read-only streaming subscription to a pane's render updates
+    /// (`zellij subscribe --pane-id terminal_<id> --format json`).
+    ///
+    /// Callers must bound concurrent subscriptions per session and drop the
+    /// returned handle promptly on completion/cancel (`kill_on_drop(true)`).
+    pub fn subscribe_pane(&self, pane: PaneId) -> Result<PaneSubscription> {
+        let mut cmd = self.base();
+        cmd.args([
+            "subscribe",
+            "--pane-id",
+            &format!("terminal_{}", pane.0),
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SandboxError::StartFailed("subscribe stdout not captured".into()))?;
+        Ok(PaneSubscription {
+            _child: child,
+            reader: BufReader::new(stdout),
+            buf: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Startup reconciliation: stops any leftover `zelcage-*.scope` systemd
+    /// units and removes orphan `sockets/*` and `homes/*` directories under
+    /// `state_root`. Safe to run once before accepting new sessions.
+    pub async fn reconcile_orphan_dirs(state_root: &Path, systemctl: &Path) -> Result<()> {
+        for sub in ["sockets", "homes"] {
+            let dir = state_root.join(sub);
+            let mut entries = match tokio::fs::read_dir(&dir).await {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if sub == "sockets" && SessionId::parse(&name_str).is_ok() {
+                    let unit = format!("zelcage-{name_str}.scope");
+                    let mut cmd = Command::new(systemctl);
+                    cmd.args(["--user", "kill", "--signal=SIGKILL", &unit]);
+                    let _ = run_bounded(cmd, None, Duration::from_secs(3), 4096).await;
+                }
+                let path = entry.path();
+                match tokio::fs::remove_dir_all(&path).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Event decoded from one JSON line emitted by `zellij subscribe --format json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum PaneRenderEvent {
+    PaneUpdate {
+        #[serde(default)]
+        is_initial: bool,
+        #[serde(default)]
+        viewport: Vec<String>,
+        #[serde(default)]
+        scrollback: Option<Vec<String>>,
+    },
+    PaneClosed {},
+    #[serde(other)]
+    Other,
+}
+
+/// Streaming handle to `zellij subscribe`. Dropping it kills the child.
+#[derive(Debug)]
+pub struct PaneSubscription {
+    _child: Child,
+    reader: BufReader<ChildStdout>,
+    buf: Vec<u8>,
+}
+
+impl PaneSubscription {
+    /// Reads the next render event line (bounded to [`SUBSCRIBE_LINE_CAP`]).
+    ///
+    /// Cancel-safe? `read_until` on a `BufReader` is NOT strictly cancel-safe
+    /// across arbitrary `tokio::select!` branches unless the same buffer isn't
+    /// discarded mid-line — wait: `tokio::io::AsyncBufReadExt::read_until`
+    /// appends into `self.buf`, so if cancelled mid-line the partial bytes stay
+    /// in `self.buf` and the next call resumes cleanly! Bounded by
+    /// `SUBSCRIBE_LINE_CAP`.
+    pub async fn next_update(&mut self) -> Result<Option<PaneRenderEvent>> {
+        loop {
+            self.buf.clear();
+            let n = (&mut self.reader)
+                .take(SUBSCRIBE_LINE_CAP as u64)
+                .read_until(b'\n', &mut self.buf)
+                .await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if n >= SUBSCRIBE_LINE_CAP && !self.buf.ends_with(b"\n") {
+                // Discard rest of oversized line to stay O(1) memory.
+                let mut discard = [0u8; 4096];
+                loop {
+                    let available = self.reader.fill_buf().await?;
+                    if available.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                        self.reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = available.len().min(discard.len());
+                    discard[..len].copy_from_slice(&available[..len]);
+                    self.reader.consume(len);
+                }
+                continue;
+            }
+            let line = self.buf.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            let ev: PaneRenderEvent = serde_json::from_slice(line)
+                .map_err(|e| SandboxError::Protocol(format!("subscribe json: {e}")))?;
+            return Ok(Some(ev));
+        }
     }
 }

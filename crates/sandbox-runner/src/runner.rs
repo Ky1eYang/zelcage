@@ -152,14 +152,21 @@ impl SandboxRunner {
             tokio::task::spawn_blocking(move || AnchorClient::spawn(&zellij, &paths, &id, size))
                 .await
                 .map_err(|e| SandboxError::StartFailed(format!("anchor task: {e}")))??;
+        let anchor = Arc::new(anchor);
+        let mut anchor_rx = anchor.subscribe();
         handle.anchor = Some(anchor);
+
+        // Wait briefly for the anchor client's first PTY frame so the bridge
+        // plugin is already attached before we send `pipe`.
+        let _ = tokio::time::timeout(Duration::from_secs(2), anchor_rx.recv()).await;
 
         let mut backoff = Duration::from_millis(50);
         loop {
-            match handle.ctl.ping().await {
-                Ok(protocol::bridge::BridgeResponse::Ok { .. }) => return Ok(()),
-                Ok(other) => debug!(?other, "bridge not ready"),
-                Err(e) => debug!("bridge not ready: {e}"),
+            match tokio::time::timeout(Duration::from_secs(2), handle.ctl.ping()).await {
+                Ok(Ok(protocol::bridge::BridgeResponse::Ok { .. })) => return Ok(()),
+                Ok(Ok(other)) => debug!(?other, "bridge not ready"),
+                Ok(Err(e)) => debug!("bridge not ready: {e}"),
+                Err(_) => debug!("bridge ping timed out, retrying"),
             }
             if tokio::time::Instant::now() + backoff > deadline {
                 return Err(SandboxError::Timeout(self.cfg.spawn_timeout));
@@ -232,7 +239,7 @@ pub struct SandboxHandle {
     logger: JoinHandle<()>,
     cfg: Arc<RunnerConfig>,
     ctl: ZellijCtl,
-    anchor: Option<AnchorClient>,
+    anchor: Option<Arc<AnchorClient>>,
     destroyed: bool,
 }
 
@@ -243,7 +250,12 @@ impl SandboxHandle {
 
     /// The persistent PTY client (Web terminal stream source).
     pub fn anchor(&self) -> Option<&AnchorClient> {
-        self.anchor.as_ref()
+        self.anchor.as_deref()
+    }
+
+    /// Shared handle to the persistent PTY client.
+    pub fn anchor_arc(&self) -> Option<Arc<AnchorClient>> {
+        self.anchor.clone()
     }
 
     pub fn cgroup_path(&self) -> Option<&std::path::Path> {

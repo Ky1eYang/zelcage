@@ -3,7 +3,7 @@
 //! `BTreeMap<SessionId, Arc<SessionEntry>>`: lookup O(log N); because session
 //! ids are `UUIDv7` (time ordered), keyset pagination `id > cursor LIMIT n` is a
 //! range scan of O(log N + n). Listing clones `Arc`s under the lock and
-//! releases it before any serialisation or IO (AGENTS.md §2.2, §3.1).
+//! releases it before any serialisation or IO (`AGENTS.md` §2.2, §3.1).
 //!
 //! Lock order: `Registry` → `Session` → `Pane`. This module only takes the
 //! registry lock and never awaits while holding it.
@@ -12,9 +12,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use protocol::SessionId;
+use sandbox_runner::{AnchorClient, CgroupStats, ZellijCtl};
 use serde::Serialize;
+use tokio::sync::{Semaphore, mpsc, watch};
 
 pub const MAX_PAGE: usize = 200;
+const MAX_CONCURRENT_WAITS_PER_SESSION: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,15 +27,73 @@ pub enum SessionState {
     Closing,
 }
 
-/// Immutable registry entry; mutable per-session state lives in the session actor.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
+pub enum SessionCmd {
+    Close(tokio::sync::oneshot::Sender<Result<(), String>>),
+}
+
+/// Live handles for a running session (lock-free access to stats/state/anchor).
+#[derive(Debug)]
+pub struct SessionRuntime {
+    pub ctl: ZellijCtl,
+    pub anchor: Arc<AnchorClient>,
+    pub state_rx: watch::Receiver<SessionState>,
+    pub stats_rx: watch::Receiver<Option<CgroupStats>>,
+    pub wait_permits: Arc<Semaphore>,
+    pub cmd_tx: mpsc::Sender<SessionCmd>,
+}
+
+/// Registry entry; mutable per-session state lives in the session actor and is
+/// broadcast through lock-free `watch` channels.
+#[derive(Debug)]
 pub struct SessionEntry {
     pub session_id: SessionId,
     pub name: Option<String>,
     pub workspace: String,
+    pub initial_cols: u16,
+    pub initial_rows: u16,
     pub created_at_ms: u64,
-    #[serde(skip)]
     pub state: RwLock<SessionState>,
+    pub runtime: Option<Arc<SessionRuntime>>,
+}
+
+/// JSON summary returned by `/api/sessions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub name: Option<String>,
+    pub workspace: String,
+    pub initial_cols: u16,
+    pub initial_rows: u16,
+    pub created_at_ms: u64,
+    pub state: SessionState,
+    pub stats: Option<CgroupStats>,
+}
+
+impl SessionEntry {
+    pub fn current_state(&self) -> SessionState {
+        if let Some(rt) = &self.runtime {
+            return *rt.state_rx.borrow();
+        }
+        self.state.read().map_or(SessionState::Closing, |s| *s)
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            session_id: self.session_id.clone(),
+            name: self.name.clone(),
+            workspace: self.workspace.clone(),
+            initial_cols: self.initial_cols,
+            initial_rows: self.initial_rows,
+            created_at_ms: self.created_at_ms,
+            state: self.current_state(),
+            stats: self.runtime.as_ref().and_then(|rt| *rt.stats_rx.borrow()),
+        }
+    }
+
+    pub fn new_wait_semaphore() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(MAX_CONCURRENT_WAITS_PER_SESSION))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -102,8 +163,11 @@ mod tests {
             session_id: SessionId::parse(&format!("{n:032x}")).unwrap(),
             name: None,
             workspace: "/tmp".into(),
+            initial_cols: 120,
+            initial_rows: 40,
             created_at_ms: 0,
             state: RwLock::new(SessionState::Running),
+            runtime: None,
         }
     }
 

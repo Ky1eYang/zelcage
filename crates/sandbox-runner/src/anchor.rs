@@ -188,6 +188,21 @@ impl AnchorClient {
             let _ = k.kill();
         }
     }
+
+    /// Sends `SIGWINCH` to the PTY foreground process group so `zellij attach`
+    /// repaints the full viewport without altering dimensions. O(1).
+    pub fn trigger_redraw(&self) {
+        let pgid = self
+            .master
+            .lock()
+            .ok()
+            .and_then(|m| m.process_group_leader());
+        if let Some(raw) = pgid
+            && let Some(pid) = rustix::process::Pid::from_raw(raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::WINCH);
+        }
+    }
 }
 
 impl Drop for AnchorClient {

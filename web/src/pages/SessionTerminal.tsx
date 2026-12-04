@@ -20,6 +20,7 @@ export function SessionTerminal() {
   const { sessionId = '' } = useParams()
   const hostRef = useRef<HTMLDivElement>(null)
   const [status, setStatus] = useState<Status>('connecting')
+  const [dims, setDims] = useState({ cols: 0, rows: 0 })
 
   useEffect(() => {
     const host = hostRef.current
@@ -31,11 +32,14 @@ export function SessionTerminal() {
     term.loadAddon(new WebLinksAddon())
     term.open(host)
     try {
-      term.loadAddon(new WebglAddon())
+      const webgl = new WebglAddon()
+      webgl.onContextLoss(() => webgl.dispose())
+      term.loadAddon(webgl)
     } catch {
       // WebGL unavailable: fall back to the DOM renderer.
     }
     fit.fit()
+    setDims({ cols: term.cols, rows: term.rows })
 
     // Let the browser keep common shortcuts instead of sending them to the PTY.
     term.attachCustomKeyEventHandler(
@@ -46,9 +50,15 @@ export function SessionTerminal() {
     let disposed = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let lastCols = term.cols
+    let lastRows = term.rows
     const encoder = new TextEncoder()
 
-    const sendResize = () => {
+    const sendResize = (force = false) => {
+      if (!force && term.cols === lastCols && term.rows === lastRows) return
+      lastCols = term.cols
+      lastRows = term.rows
+      setDims({ cols: term.cols, rows: term.rows })
       if (ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
       }
@@ -65,7 +75,7 @@ export function SessionTerminal() {
       socket.onopen = () => {
         attempt = 0
         setStatus('open')
-        sendResize()
+        sendResize(true)
         socket.send(JSON.stringify({ type: 'redraw' }))
       }
       socket.onmessage = (ev: MessageEvent<ArrayBuffer | string>) => {
@@ -91,7 +101,7 @@ export function SessionTerminal() {
       resizeTimer = setTimeout(() => {
         resizeTimer = undefined
         fit.fit()
-        sendResize()
+        sendResize(false)
       }, RESIZE_THROTTLE_MS)
     })
     observer.observe(host)
@@ -110,13 +120,21 @@ export function SessionTerminal() {
   }, [sessionId])
 
   return (
-    <div className="flex h-full flex-col bg-black">
+    <div
+      className="flex h-full flex-col bg-black"
+      data-status={status}
+      data-cols={dims.cols}
+      data-rows={dims.rows}
+    >
       <header className="flex items-center gap-4 px-3 py-1 text-xs text-slate-300">
         <Link to="/" className="underline">
           ← Sessions
         </Link>
         <span className="font-mono">{sessionId}</span>
-        <span>{status}</span>
+        <span data-testid="ws-status">{status}</span>
+        <span className="ml-auto font-mono text-slate-400" data-testid="term-dims">
+          {dims.cols}×{dims.rows}
+        </span>
       </header>
       <div ref={hostRef} className="min-h-0 flex-1" />
     </div>

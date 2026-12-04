@@ -1,0 +1,915 @@
+//! Session lifecycle manager, supervisor actor, and tool execution.
+
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use protocol::bridge::{
+    BridgeData, BridgeErrorCode, BridgeResponse, ScrollbackRequest, WriteRequest,
+};
+use protocol::tools::{
+    ActionInput, ActionOp, CreateSessionInput, Direction, ImageFormat as ToolImageFormat,
+    RunCommandInput, ScreenshotInput, SendInputInput, SnapshotInput, Theme, WaitForInput,
+};
+use protocol::{
+    PaneId, SessionId, SnapshotData, TabId, Topology, ValidationError, WaitConfig, WaitMode,
+};
+use regex::Regex;
+use sandbox_runner::spec::resolve_workspace;
+use sandbox_runner::zellij_ctl::ZellijCtl;
+use sandbox_runner::{
+    CgroupStats, SandboxError, SandboxHandle, SandboxRunner, SandboxSpec, TermSize,
+};
+use serde::Serialize;
+use term_render::ImageFormat as RenderImageFormat;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::{debug, info, warn};
+
+use crate::db::{PersistedSession, SessionDb};
+use crate::keys;
+use crate::registry::{Registry, SessionCmd, SessionEntry, SessionRuntime, SessionState};
+use crate::render_pool::{RenderPool, RenderPoolError};
+use crate::wait::{PaneFrame, PaneStream, WaitError, ZellijPaneStream, run_wait};
+
+const STATS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const CMD_QUEUE_CAP: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GatewayError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("session not found")]
+    NotFound,
+    #[error("pane {0} not found")]
+    PaneNotFound(PaneId),
+    #[error("session is closing")]
+    Closing,
+    #[error("timed out waiting for session operation")]
+    Timeout,
+    #[error("internal sandbox error: {0}")]
+    Internal(String),
+}
+
+impl From<ValidationError> for GatewayError {
+    fn from(e: ValidationError) -> Self {
+        Self::BadRequest(e.to_string())
+    }
+}
+
+impl From<WaitError> for GatewayError {
+    fn from(e: WaitError) -> Self {
+        match e {
+            WaitError::InvalidConfig(m) | WaitError::InvalidRegex(m) => Self::BadRequest(m),
+            WaitError::Stream(m) => Self::Internal(m),
+        }
+    }
+}
+
+impl From<RenderPoolError> for GatewayError {
+    fn from(e: RenderPoolError) -> Self {
+        match e {
+            RenderPoolError::Timeout => Self::Timeout,
+            RenderPoolError::Render(re) => Self::BadRequest(re.to_string()),
+            RenderPoolError::Closed | RenderPoolError::Join(_) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
+impl From<SandboxError> for GatewayError {
+    fn from(e: SandboxError) -> Self {
+        match e {
+            // Avoid leaking host paths in external errors while giving actionable reasons.
+            SandboxError::InvalidWorkspace(msg) => {
+                Self::BadRequest(format!("invalid workspace: {msg}"))
+            }
+            SandboxError::Timeout(_) => Self::Timeout,
+            SandboxError::CommandFailed { status, stderr, .. } => Self::Internal(format!(
+                "zellij command failed ({status}): {}",
+                stderr.trim()
+            )),
+            SandboxError::Config(_)
+            | SandboxError::StartFailed(_)
+            | SandboxError::Protocol(_)
+            | SandboxError::Io(_) => Self::Internal("sandbox operation failed".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateSessionResult {
+    pub session_id: SessionId,
+    pub tab_id: TabId,
+    pub pane_id: PaneId,
+    pub topology: Topology,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloseSessionResult {
+    pub session_id: SessionId,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotResult {
+    pub session_id: SessionId,
+    pub tab_id: Option<TabId>,
+    pub pane_id: PaneId,
+    pub format: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub data_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_preview: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionResult {
+    pub session_id: SessionId,
+    pub op: ActionOp,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<TabId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<PaneId>,
+}
+
+/// Central coordinator owning the sandbox runner, registry, DB, render pool,
+/// and tracked background actor tasks.
+#[derive(Debug, Clone)]
+pub struct SessionManager {
+    pub runner: SandboxRunner,
+    pub db: SessionDb,
+    pub registry: Arc<Registry>,
+    pub render_pool: RenderPool,
+    pub tracker: TaskTracker,
+    pub shutdown: CancellationToken,
+}
+
+impl SessionManager {
+    pub fn new(
+        runner: SandboxRunner,
+        db: SessionDb,
+        registry: Arc<Registry>,
+        render_pool: RenderPool,
+        tracker: TaskTracker,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            runner,
+            db,
+            registry,
+            render_pool,
+            tracker,
+            shutdown,
+        }
+    }
+
+    /// Startup reconciliation: marks stale DB rows closed and removes leftover
+    /// systemd scopes / runtime dirs from an unclean shutdown.
+    pub async fn reconcile_on_startup(&self) {
+        let now = unix_ms();
+        match self.db.close_all_stale(now).await {
+            Ok(n) if n > 0 => warn!(closed = n, "marked stale sessions closed on startup"),
+            Ok(_) => {}
+            Err(e) => warn!("failed to reconcile DB stale sessions: {e}"),
+        }
+        let cfg = self.runner.config();
+        if let Err(e) = ZellijCtl::reconcile_orphan_dirs(&cfg.state_root, &cfg.systemctl).await {
+            warn!("failed to reconcile orphan sandbox dirs: {e}");
+        }
+    }
+
+    pub fn lookup(&self, id: &SessionId) -> Result<Arc<SessionEntry>, GatewayError> {
+        self.registry.get(id).ok_or(GatewayError::NotFound)
+    }
+
+    fn require_running(&self, id: &SessionId) -> Result<Arc<SessionRuntime>, GatewayError> {
+        let entry = self.lookup(id)?;
+        if entry.current_state() == SessionState::Closing {
+            return Err(GatewayError::Closing);
+        }
+        entry
+            .runtime
+            .clone()
+            .ok_or_else(|| GatewayError::Internal("session runtime missing".into()))
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub async fn create_session(
+        &self,
+        input: CreateSessionInput,
+    ) -> Result<CreateSessionResult, GatewayError> {
+        input.validate()?;
+        let workspace_path = resolve_workspace(self.runner.config(), &input.workspace).await?;
+        let workspace_str = workspace_path.to_string_lossy().into_owned();
+        let session_id = SessionId::parse(&uuid::Uuid::now_v7().simple().to_string())
+            .map_err(|e| GatewayError::Internal(e.to_string()))?;
+        let created_ms = unix_ms();
+
+        self.db
+            .insert_session(&PersistedSession {
+                session_id: session_id.clone(),
+                name: input.name.clone(),
+                workspace: workspace_str.clone(),
+                initial_cols: input.initial_cols,
+                initial_rows: input.initial_rows,
+                state: SessionState::Starting,
+                created_at_ms: created_ms,
+            })
+            .await
+            .map_err(|e| GatewayError::Internal(format!("db insert: {e}")))?;
+
+        let spec = SandboxSpec {
+            session_id: session_id.clone(),
+            workspace: workspace_path,
+            policy: input.sandbox_policy,
+            size: TermSize {
+                cols: input.initial_cols,
+                rows: input.initial_rows,
+            },
+        };
+        let mut handle = match self.runner.spawn(spec).await {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self.db.mark_closed(&session_id, unix_ms()).await;
+                return Err(e.into());
+            }
+        };
+
+        let Some(anchor) = handle.anchor_arc() else {
+            let _ = handle.destroy().await;
+            let _ = self.db.mark_closed(&session_id, unix_ms()).await;
+            return Err(GatewayError::Internal("anchor client not attached".into()));
+        };
+        let ctl = handle.ctl().clone();
+
+        if let Err(e) = self.db.set_state(&session_id, SessionState::Running).await {
+            let _ = handle.destroy().await;
+            let _ = self.db.mark_closed(&session_id, unix_ms()).await;
+            return Err(GatewayError::Internal(format!("db update: {e}")));
+        }
+
+        let (state_tx, state_rx) = watch::channel(SessionState::Running);
+        let (stats_tx, stats_rx) = watch::channel(handle.stats().await.ok());
+        let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAP);
+
+        let entry = SessionEntry {
+            session_id: session_id.clone(),
+            name: input.name,
+            workspace: workspace_str,
+            initial_cols: input.initial_cols,
+            initial_rows: input.initial_rows,
+            created_at_ms: u64::try_from(created_ms).unwrap_or(0),
+            state: RwLock::new(SessionState::Running),
+            runtime: Some(Arc::new(SessionRuntime {
+                ctl: ctl.clone(),
+                anchor,
+                state_rx,
+                stats_rx,
+                wait_permits: SessionEntry::new_wait_semaphore(),
+                cmd_tx,
+            })),
+        };
+        self.registry
+            .insert(entry)
+            .map_err(|e| GatewayError::Internal(e.to_string()))?;
+
+        // Spawn 1 supervisor actor per session (owns `SandboxHandle`).
+        self.tracker.spawn(run_session_actor(ActorCtx {
+            session_id: session_id.clone(),
+            handle,
+            cmd_rx,
+            state_tx,
+            stats_tx,
+            db: self.db.clone(),
+            registry: Arc::clone(&self.registry),
+            shutdown: self.shutdown.clone(),
+        }));
+
+        let topology = self.get_topology(&session_id).await?;
+        let (tab_id, pane_id) = topology
+            .tabs
+            .first()
+            .and_then(|t| t.panes.first().map(|p| (t.tab_id, p.pane_id)))
+            .ok_or_else(|| {
+                GatewayError::Internal("session started with no terminal pane".into())
+            })?;
+
+        info!(%session_id, %tab_id, %pane_id, "session created");
+        Ok(CreateSessionResult {
+            session_id,
+            tab_id,
+            pane_id,
+            topology,
+        })
+    }
+
+    #[tracing::instrument(skip_all, fields(session_id = %id))]
+    pub async fn close_session(&self, id: &SessionId) -> Result<CloseSessionResult, GatewayError> {
+        let Some(entry) = self.registry.get(id) else {
+            return Err(GatewayError::NotFound);
+        };
+        let Some(rt) = &entry.runtime else {
+            return Err(GatewayError::Internal("session runtime missing".into()));
+        };
+        let (tx, rx) = oneshot::channel();
+        if rt.cmd_tx.send(SessionCmd::Close(tx)).await.is_ok() {
+            match tokio::time::timeout(CLOSE_TIMEOUT, rx).await {
+                Ok(Ok(Ok(())) | Err(_)) => {}
+                Ok(Ok(Err(e))) => return Err(GatewayError::Internal(e)),
+                Err(_) => return Err(GatewayError::Timeout),
+            }
+        }
+        Ok(CloseSessionResult {
+            session_id: id.clone(),
+            closed: true,
+        })
+    }
+
+    pub async fn get_topology(&self, id: &SessionId) -> Result<Topology, GatewayError> {
+        let rt = self.require_running(id)?;
+        let resp = rt.ctl.topology().await?;
+        match decode_bridge(resp)? {
+            BridgeData::Topology(t) => Ok(t),
+            other => Err(GatewayError::Internal(format!(
+                "unexpected topology reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Strictly read-only: never resizes, never moves focus.
+    pub async fn snapshot(&self, input: SnapshotInput) -> Result<SnapshotData, GatewayError> {
+        input.validate()?;
+        let rt = self.require_running(&input.target.session_id)?;
+        let topo = self.get_topology(&input.target.session_id).await?;
+        let (tab_id, cols, rows) = find_pane(&topo, input.target.pane_id)?;
+
+        if input.include_ansi {
+            let full = input.lines.is_some();
+            let raw = rt.ctl.dump_screen(input.target.pane_id, full, true).await?;
+            let text = trim_lines(&raw, input.lines);
+            return Ok(SnapshotData {
+                session_id: input.target.session_id,
+                tab_id: Some(tab_id),
+                pane_id: input.target.pane_id,
+                cols,
+                rows,
+                cursor: None,
+                text,
+                wait_status: None,
+                elapsed_ms: None,
+                exit_code: None,
+            });
+        }
+
+        let resp = rt
+            .ctl
+            .scrollback(&ScrollbackRequest {
+                pane_id: input.target.pane_id,
+                full: input.lines.is_some(),
+                max_lines: input.lines,
+            })
+            .await?;
+        match decode_bridge(resp)? {
+            BridgeData::Scrollback {
+                cols: sb_cols,
+                rows: sb_rows,
+                above,
+                viewport,
+                cursor,
+                ..
+            } => {
+                let mut combined = above;
+                let mut vp = viewport;
+                while vp.last().is_some_and(|l| l.trim_end().is_empty()) {
+                    vp.pop();
+                }
+                combined.extend(vp);
+                if let Some(limit) = input.lines {
+                    let lim = limit as usize;
+                    if combined.len() > lim {
+                        combined.drain(..combined.len() - lim);
+                    }
+                }
+                let text = combined
+                    .into_iter()
+                    .map(|l| l.trim_end().to_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(SnapshotData {
+                    session_id: input.target.session_id,
+                    tab_id: Some(tab_id),
+                    pane_id: input.target.pane_id,
+                    cols: if sb_cols > 0 { sb_cols } else { cols },
+                    rows: if sb_rows > 0 { sb_rows } else { rows },
+                    cursor,
+                    text,
+                    wait_status: None,
+                    elapsed_ms: None,
+                    exit_code: None,
+                })
+            }
+            other => Err(GatewayError::Internal(format!(
+                "unexpected scrollback reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Strictly read-only screenshot: never resizes, never moves focus.
+    pub async fn screenshot(
+        &self,
+        input: ScreenshotInput,
+    ) -> Result<ScreenshotResult, GatewayError> {
+        let started = Instant::now();
+        let rt = self.require_running(&input.target.session_id)?;
+        let topo = self.get_topology(&input.target.session_id).await?;
+        let (tab_id, cols, rows) = find_pane(&topo, input.target.pane_id)?;
+
+        let dumped = rt
+            .ctl
+            .dump_screen(input.target.pane_id, false, true)
+            .await?;
+        let ansi = normalize_crlf(&dumped);
+        let fmt = match input.format {
+            ToolImageFormat::Png => RenderImageFormat::Png,
+            ToolImageFormat::Webp => RenderImageFormat::Webp,
+        };
+        let dark = matches!(input.theme, Theme::Dark);
+        let rendered = self
+            .render_pool
+            .render(ansi, cols, rows, fmt, dark, input.include_text_preview)
+            .await?;
+
+        let (fmt_name, mime) = match input.format {
+            ToolImageFormat::Png => ("png", "image/png"),
+            ToolImageFormat::Webp => ("webp", "image/webp"),
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(ScreenshotResult {
+            session_id: input.target.session_id,
+            tab_id: Some(tab_id),
+            pane_id: input.target.pane_id,
+            format: fmt_name.to_owned(),
+            mime_type: mime.to_owned(),
+            width: rendered.width,
+            height: rendered.height,
+            data_base64: BASE64.encode(&rendered.bytes),
+            text_preview: rendered.text_preview.map(|t| t.text),
+            elapsed_ms,
+        })
+    }
+
+    pub async fn send_input(&self, input: SendInputInput) -> Result<SnapshotData, GatewayError> {
+        input.validate()?;
+        let key_bytes = if input.keys.is_empty() {
+            None
+        } else {
+            Some(keys::encode_keys(&input.keys).map_err(GatewayError::BadRequest)?)
+        };
+        let wait_cfg = input.wait.unwrap_or_default();
+        wait_cfg.validate()?;
+
+        self.write_and_wait(
+            &input.target.session_id,
+            input.target.pane_id,
+            input.text,
+            key_bytes,
+            &wait_cfg,
+        )
+        .await
+    }
+
+    pub async fn run_command(&self, input: RunCommandInput) -> Result<SnapshotData, GatewayError> {
+        input.validate()?;
+        let wait_cfg = input.wait.unwrap_or_default();
+        wait_cfg.validate()?;
+
+        let (payload, nonce) = if input.capture_exit_code {
+            let n = &uuid::Uuid::now_v7().simple().to_string()[..8];
+            let cmd = input.command.trim_end_matches(['\r', '\n']);
+            (
+                format!("{cmd}; printf '\\n__ZC_EC_{n}_%d__\\n' $?\n"),
+                Some(n.to_owned()),
+            )
+        } else {
+            (format!("{}\n", input.command), None)
+        };
+
+        let mut snap = self
+            .write_and_wait(
+                &input.target.session_id,
+                input.target.pane_id,
+                Some(payload),
+                None,
+                &wait_cfg,
+            )
+            .await?;
+
+        if let Some(n) = nonce {
+            let (cleaned, code) = extract_exit_code(&snap.text, &n);
+            snap.text = cleaned;
+            snap.exit_code = code;
+        }
+        Ok(snap)
+    }
+
+    pub async fn wait_for(&self, input: WaitForInput) -> Result<SnapshotData, GatewayError> {
+        input.wait.validate()?;
+        let rt = self.require_running(&input.target.session_id)?;
+        let topo = self.get_topology(&input.target.session_id).await?;
+        let _ = find_pane(&topo, input.target.pane_id)?;
+
+        let started = Instant::now();
+        let outcome = {
+            let _permit = acquire_wait_permit(&rt.wait_permits, input.wait.timeout_ms).await?;
+            let stream = needs_stream(&input.wait)
+                .then(|| rt.ctl.subscribe_pane(input.target.pane_id))
+                .transpose()?
+                .map(ZellijPaneStream::new);
+            run_wait(&input.wait, stream, true, started).await?
+        };
+
+        let mut snap = self
+            .snapshot(SnapshotInput {
+                target: input.target,
+                lines: None,
+                include_ansi: false,
+            })
+            .await?;
+        snap.wait_status = Some(outcome.status);
+        snap.elapsed_ms = Some(outcome.elapsed_ms);
+        Ok(snap)
+    }
+
+    pub async fn action(&self, input: ActionInput) -> Result<ActionResult, GatewayError> {
+        input.validate()?;
+        let rt = self.require_running(&input.session_id)?;
+
+        let mut args: Vec<String> = Vec::new();
+        match input.op {
+            ActionOp::NewPane => {
+                args.push("new-pane".into());
+                args.push("--no-focus".into());
+                if let Some(tab) = input.tab_id {
+                    args.push("--tab-id".into());
+                    args.push(tab.0.to_string());
+                }
+                if let Some(dir) = input.direction {
+                    args.push("--direction".into());
+                    args.push(match dir {
+                        Direction::Right => "right".into(),
+                        Direction::Down => "down".into(),
+                    });
+                }
+                if let Some(name) = input.name {
+                    args.push("--name".into());
+                    args.push(name);
+                }
+            }
+            ActionOp::ClosePane => {
+                let pane = input
+                    .pane_id
+                    .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
+                args.extend([
+                    "close-pane".into(),
+                    "--pane-id".into(),
+                    format!("terminal_{}", pane.0),
+                ]);
+            }
+            ActionOp::NewTab => {
+                args.push("new-tab".into());
+                if let Some(name) = input.name {
+                    args.push("--name".into());
+                    args.push(name);
+                }
+            }
+            ActionOp::CloseTab => {
+                let tab = input
+                    .tab_id
+                    .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
+                args.extend(["close-tab-by-id".into(), tab.0.to_string()]);
+            }
+            ActionOp::RenamePane => {
+                let pane = input
+                    .pane_id
+                    .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
+                let name = input
+                    .name
+                    .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
+                args.extend([
+                    "rename-pane".into(),
+                    "--pane-id".into(),
+                    format!("terminal_{}", pane.0),
+                    name,
+                ]);
+            }
+            ActionOp::RenameTab => {
+                let tab = input
+                    .tab_id
+                    .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
+                let name = input
+                    .name
+                    .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
+                args.extend(["rename-tab-by-id".into(), tab.0.to_string(), name]);
+            }
+        }
+
+        let out = rt.ctl.action(&args).await?;
+        let trimmed = out.trim();
+        let pane_id = match input.op {
+            ActionOp::NewPane => parse_terminal_pane_id(trimmed),
+            _ => input.pane_id,
+        };
+        let tab_id = match input.op {
+            ActionOp::NewTab => trimmed.parse::<u32>().ok().map(TabId),
+            _ => input.tab_id,
+        };
+        Ok(ActionResult {
+            session_id: input.session_id,
+            op: input.op,
+            ok: true,
+            tab_id,
+            pane_id,
+        })
+    }
+
+    async fn write_and_wait(
+        &self,
+        session_id: &SessionId,
+        pane_id: PaneId,
+        text: Option<String>,
+        bytes: Option<Vec<u8>>,
+        wait_cfg: &WaitConfig,
+    ) -> Result<SnapshotData, GatewayError> {
+        let rt = self.require_running(session_id)?;
+        let _wait_permit = acquire_wait_permit(&rt.wait_permits, wait_cfg.timeout_ms).await?;
+
+        // Subscribe BEFORE writing so no output between write and wait is missed.
+        let pre_stream = if needs_stream(wait_cfg) {
+            let mut sub = rt.ctl.subscribe_pane(pane_id)?;
+            let first = tokio::time::timeout(INITIAL_FRAME_TIMEOUT, sub.next_update())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            let initial_frame = first.map(|ev| match ev {
+                sandbox_runner::zellij_ctl::PaneRenderEvent::PaneUpdate {
+                    is_initial,
+                    viewport,
+                    ..
+                } => PaneFrame {
+                    lines: viewport,
+                    is_initial,
+                    closed: false,
+                },
+                sandbox_runner::zellij_ctl::PaneRenderEvent::PaneClosed {} => PaneFrame {
+                    lines: Vec::new(),
+                    is_initial: false,
+                    closed: true,
+                },
+                sandbox_runner::zellij_ctl::PaneRenderEvent::Other => PaneFrame {
+                    lines: Vec::new(),
+                    is_initial: true,
+                    closed: false,
+                },
+            });
+            Some(PreloadedPaneStream {
+                initial: initial_frame,
+                inner: ZellijPaneStream::new(sub),
+            })
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        let resp = rt
+            .ctl
+            .write(&WriteRequest {
+                pane_id,
+                text,
+                bytes,
+            })
+            .await?;
+        let _ = decode_bridge(resp)?;
+
+        let outcome = run_wait(wait_cfg, pre_stream, false, started).await?;
+        let mut snap = self
+            .snapshot(SnapshotInput {
+                target: protocol::tools::PaneRef {
+                    session_id: session_id.clone(),
+                    tab_id: None,
+                    pane_id,
+                },
+                lines: None,
+                include_ansi: false,
+            })
+            .await?;
+        snap.wait_status = Some(outcome.status);
+        snap.elapsed_ms = Some(outcome.elapsed_ms);
+        Ok(snap)
+    }
+}
+
+struct ActorCtx {
+    session_id: SessionId,
+    handle: SandboxHandle,
+    cmd_rx: mpsc::Receiver<SessionCmd>,
+    state_tx: watch::Sender<SessionState>,
+    stats_tx: watch::Sender<Option<CgroupStats>>,
+    db: SessionDb,
+    registry: Arc<Registry>,
+    shutdown: CancellationToken,
+}
+
+async fn run_session_actor(mut ctx: ActorCtx) {
+    let mut ticker = tokio::time::interval(STATS_SAMPLE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut close_reply: Option<oneshot::Sender<Result<(), String>>> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.shutdown.cancelled() => {
+                debug!(session_id = %ctx.session_id, "gateway shutting down; destroying sandbox");
+                break;
+            }
+            cmd = ctx.cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Close(reply)) => {
+                        close_reply = Some(reply);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            status = ctx.handle.wait_exit() => {
+                warn!(session_id = %ctx.session_id, ?status, "sandbox exited unexpectedly");
+                break;
+            }
+            _ = ticker.tick() => {
+                if let Ok(stats) = ctx.handle.stats().await {
+                    let _ = ctx.stats_tx.send(Some(stats));
+                }
+            }
+        }
+    }
+
+    let _ = ctx.state_tx.send(SessionState::Closing);
+    let _ = ctx
+        .db
+        .set_state(&ctx.session_id, SessionState::Closing)
+        .await;
+    let destroy_res = ctx.handle.destroy().await.map_err(|e| e.to_string());
+    let _ = ctx.db.mark_closed(&ctx.session_id, unix_ms()).await;
+    ctx.registry.remove(&ctx.session_id);
+    if let Some(reply) = close_reply {
+        let _ = reply.send(destroy_res);
+    }
+}
+
+struct PreloadedPaneStream {
+    initial: Option<PaneFrame>,
+    inner: ZellijPaneStream,
+}
+
+impl PaneStream for PreloadedPaneStream {
+    async fn next_frame(&mut self) -> Result<Option<PaneFrame>, WaitError> {
+        if let Some(frame) = self.initial.take() {
+            return Ok(Some(frame));
+        }
+        self.inner.next_frame().await
+    }
+}
+
+const fn needs_stream(cfg: &WaitConfig) -> bool {
+    matches!(cfg.mode, WaitMode::Idle | WaitMode::Regex)
+}
+
+async fn acquire_wait_permit(
+    sem: &Arc<Semaphore>,
+    timeout_ms: u32,
+) -> Result<tokio::sync::OwnedSemaphorePermit, GatewayError> {
+    let dur = Duration::from_millis(u64::from(timeout_ms));
+    tokio::time::timeout(dur, Arc::clone(sem).acquire_owned())
+        .await
+        .map_err(|_| GatewayError::Timeout)?
+        .map_err(|_| GatewayError::Closing)
+}
+
+fn decode_bridge(resp: BridgeResponse) -> Result<BridgeData, GatewayError> {
+    match resp {
+        BridgeResponse::Ok { data } => Ok(data),
+        BridgeResponse::Error {
+            code: BridgeErrorCode::PaneNotFound,
+            message,
+        } => {
+            let id = message
+                .split_whitespace()
+                .find_map(|w| w.parse::<u32>().ok())
+                .map_or(PaneId(0), PaneId);
+            Err(GatewayError::PaneNotFound(id))
+        }
+        BridgeResponse::Error {
+            code: BridgeErrorCode::BadRequest | BridgeErrorCode::PayloadTooLarge,
+            message,
+        } => Err(GatewayError::BadRequest(message)),
+        BridgeResponse::Error { message, .. } => Err(GatewayError::Internal(message)),
+    }
+}
+
+fn find_pane(topo: &Topology, pane_id: PaneId) -> Result<(TabId, u16, u16), GatewayError> {
+    for tab in &topo.tabs {
+        if let Some(p) = tab.panes.iter().find(|p| p.pane_id == pane_id) {
+            let cols = u16::try_from(p.geometry.cols).unwrap_or(120).max(1);
+            let rows = u16::try_from(p.geometry.rows).unwrap_or(40).max(1);
+            return Ok((tab.tab_id, cols, rows));
+        }
+    }
+    Err(GatewayError::PaneNotFound(pane_id))
+}
+
+fn trim_lines(raw: &str, lines: Option<u32>) -> String {
+    let mut v: Vec<&str> = raw.lines().map(str::trim_end).collect();
+    while v.last().is_some_and(|l| l.is_empty()) {
+        v.pop();
+    }
+    if let Some(lim) = lines {
+        let lim = lim as usize;
+        if v.len() > lim {
+            v.drain(..v.len() - lim);
+        }
+    }
+    v.join("\n")
+}
+
+fn normalize_crlf(raw: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut prev = 0u8;
+    for b in raw.bytes() {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    out
+}
+
+fn parse_terminal_pane_id(s: &str) -> Option<PaneId> {
+    let tail = s.strip_prefix("terminal_")?;
+    tail.parse::<u32>().ok().map(PaneId)
+}
+
+fn extract_exit_code(text: &str, nonce: &str) -> (String, Option<i32>) {
+    let pat = format!(r"(?m)^__ZC_EC_{nonce}_(-?\d+)__\r?\n?");
+    let Ok(re) = Regex::new(&pat) else {
+        return (text.to_owned(), None);
+    };
+    let mut code = None;
+    for cap in re.captures_iter(text) {
+        if let Some(m) = cap.get(1)
+            && let Ok(v) = m.as_str().parse::<i32>()
+        {
+            code = Some(v);
+        }
+    }
+    let cleaned = re.replace_all(text, "").trim_end().to_owned();
+    (cleaned, code)
+}
+
+fn unix_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pane_id_and_exit_code() {
+        assert_eq!(parse_terminal_pane_id("terminal_12"), Some(PaneId(12)));
+        assert_eq!(parse_terminal_pane_id("plugin_1"), None);
+
+        let (clean, code) = extract_exit_code("hello\n__ZC_EC_a1b2c3d4_42__\n$ ", "a1b2c3d4");
+        assert_eq!(code, Some(42));
+        assert_eq!(clean, "hello\n$");
+    }
+
+    #[test]
+    fn crlf_normalization() {
+        assert_eq!(normalize_crlf("a\nb\r\nc"), b"a\r\nb\r\nc");
+    }
+}

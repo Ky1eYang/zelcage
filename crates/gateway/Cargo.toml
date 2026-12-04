@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 protocol = { workspace = true, features = ["schema"] }
+sandbox-runner.workspace = true
+term-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,7 +25,20 @@ tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true
 regex.workspace = true
+uuid.workspace = true
 axum.workspace = true
+rmcp.workspace = true
+sqlx.workspace = true
+jsonwebtoken.workspace = true
+base64.workspace = true
+tower-http.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+png.workspace = true
+image-webp.workspace = true
 
 [lints]
 workspace = true

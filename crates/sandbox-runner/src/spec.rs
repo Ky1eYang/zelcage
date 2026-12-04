@@ -154,6 +154,8 @@ pub fn build_argv(
             "-p".to_owned(),
             "MemorySwapMax=0".to_owned(),
             "-p".to_owned(),
+            "OOMPolicy=continue".to_owned(),
+            "-p".to_owned(),
             format!("CPUQuota={}%", p.cpu_quota_percent),
             "-p".to_owned(),
             format!("TasksMax={}", p.tasks_max),
@@ -349,6 +351,7 @@ mod tests {
         assert_eq!(a[0], "/usr/bin/systemd-run");
         assert!(a.contains(&"--unit=zelcage-0193a1b2c3d47e8f9a0b1c2d3e4f5a6b.scope".to_owned()));
         assert!(a.contains(&"MemoryMax=2048M".to_owned()));
+        assert!(a.contains(&"OOMPolicy=continue".to_owned()));
         assert!(a.contains(&"CPUQuota=200%".to_owned()));
         assert!(a.contains(&"TasksMax=256".to_owned()));
         assert!(a.contains(&"--unshare-net".to_owned()));

@@ -5,3 +5,5 @@ node_modules/
 *.db-shm
 *.db-wal
 .env
+/web/test-results
+/web/playwright-report

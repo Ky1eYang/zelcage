@@ -10,6 +10,10 @@ export function setToken(token: string): void {
   sessionStorage.setItem(TOKEN_KEY, token)
 }
 
+export function clearToken(): void {
+  sessionStorage.removeItem(TOKEN_KEY)
+}
+
 export class ApiError extends Error {
   readonly status: number
   constructor(status: number, message: string) {
@@ -28,11 +32,22 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return (await res.json()) as T
 }
 
+export interface CgroupStats {
+  memory_current: number
+  memory_max: number | null
+  cpu_usage_usec: number
+  pids_current: number
+}
+
 export interface SessionSummary {
   session_id: string
   name: string | null
   workspace: string
+  initial_cols: number
+  initial_rows: number
   created_at_ms: number
+  state: 'starting' | 'running' | 'closing'
+  stats: CgroupStats | null
 }
 
 export interface SessionPage {
@@ -40,10 +55,42 @@ export interface SessionPage {
   next_cursor: string | null
 }
 
+export interface CreateSessionInput {
+  name?: string
+  workspace: string
+  initial_cols?: number
+  initial_rows?: number
+  sandbox_policy?: {
+    memory_max_mb?: number
+    cpu_quota_percent?: number
+    tasks_max?: number
+    network_enabled?: boolean
+  }
+}
+
+export interface CreateSessionResponse {
+  session_id: string
+  tab_id: number
+  pane_id: number
+}
+
 export function listSessions(after: string | null, signal?: AbortSignal): Promise<SessionPage> {
   const q = new URLSearchParams({ limit: '50' })
   if (after) q.set('after', after)
   return apiFetch<SessionPage>(`/api/sessions?${q.toString()}`, signal ? { signal } : {})
+}
+
+export function createSession(input: CreateSessionInput): Promise<CreateSessionResponse> {
+  return apiFetch<CreateSessionResponse>('/api/sessions', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function deleteSession(sessionId: string): Promise<{ session_id: string; closed: boolean }> {
+  return apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  })
 }
 
 /**
