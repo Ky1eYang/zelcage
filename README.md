@@ -1,6 +1,6 @@
 # zelcage
 
-面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.0）。
+面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.3）。
 
 ---
 
@@ -25,7 +25,7 @@
 | [`crates/zellij-bridge-plugin`](file:///home/kyle/项目/zelcage/crates/zellij-bridge-plugin) | `wasm32-wasip1` 无 UI 后台插件，提供 `ping` / `topology` / 定向 `write` / `scrollback` |
 | [`crates/term-render`](file:///home/kyle/项目/zelcage/crates/term-render) | 纯安全 Rust ANSI 网格解析 → PNG / WebP 光栅化与纯文本预览 |
 | [`crates/gateway`](file:///home/kyle/项目/zelcage/crates/gateway) | `axum` 控制面：SQLite 注册表、`rmcp` `/mcp`、PTY WebSocket 桥接、Wait 引擎、Bearer/OAuth2 鉴权 |
-| [`web/`](file:///home/kyle/项目/zelcage/web) | React 19 + TypeScript + Tailwind CSS v4 + `@xterm/xterm` Dashboard 与交互终端 |
+| [`web/`](file:///home/kyle/项目/zelcage/web) | React 19 + TypeScript + Tailwind CSS v4 + `@xterm/xterm`。Blueprint Ivory 双主题（Warm Ivory / Matte Charcoal，Light / Dark / Auto）Dashboard 与交互终端 |
 | [`scripts/preflight.sh`](file:///home/kyle/项目/zelcage/scripts/preflight.sh) | 宿主机 Linux 沙盒依赖与内核能力前置校验脚本 |
 | [`docs/v0_1/`](file:///home/kyle/项目/zelcage/docs/v0_1) | 产品计划、验收门禁（`acceptance.md`）与各阶段实施记录 |
 
@@ -105,28 +105,30 @@ cd web && pnpm lint && pnpm typecheck && pnpm test:e2e
 ### 启动 Gateway
 
 ```bash
-# 使用 release 构建（若使用 debug 构建，将 target/release 替换为 target/debug）
-./target/release/zelcage-gateway \
-  --listen 127.0.0.1:7681 \
-  --token "replace-with-at-least-16-char-secret" \
-  --plugin-wasm target/wasm32-wasip1/release-wasm/zellij-bridge-plugin.wasm \
-  --init-bin target/release/zelcage-sandbox-init \
-  --web-dir web/dist
+# 最简启动（自动生成随机 Token 并在首屏打印，默认 CORS = *，默认 workspace 根目录 = ~/.zelcage）
+./target/release/zelcage-gateway --web-dir web/dist
+
+# 或手动指定静态 Token / 无鉴权（仅本机回环调试）
+./target/release/zelcage-gateway --token "replace-with-at-least-16-char-secret" --web-dir web/dist
+./target/release/zelcage-gateway --no-token --web-dir web/dist
 ```
 
-> 默认只允许将 `$HOME` 与 `/tmp` 下的**子目录**（且排除 `~/.ssh`、`~/.aws` 等敏感目录）作为 `workspace`。如需放行其他根目录，可重复传入 `--allowed-root <DIR>`。
+> 默认将 `$HOME/.zelcage` 作为 `workspace` 根目录；创建会话时可直接传相对路径（如 `"my-app"`，不存在会自动创建）或省略 `workspace`（自动生成以会话名/ID 命名的目录），仍排除 `~/.ssh`、`~/.aws` 等敏感目录。如需额外放行根目录，可重复传入 `--allowed-root <DIR>`。
 
 #### 常用参数与环境变量
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `--listen` | `ZELCAGE_LISTEN` | `127.0.0.1:7681` | 监听地址（无 TLS 时建议仅绑定回环） |
-| `--token` | `ZELCAGE_TOKEN` | （必填，≥ 16 字节） | Dashboard API / WS / MCP Bearer 鉴权令牌 |
+| `--token` | `ZELCAGE_TOKEN` | 自动生成 32 位随机 Token | Dashboard API / WS / MCP Bearer 鉴权令牌（手传需 ≥ 16 字节，启动首屏会展示随机 Token） |
+| `--no-token` | `ZELCAGE_NO_TOKEN` | `false` | 显式关闭 Bearer 鉴权（仅建议本机可信环境使用） |
 | `--db-path` | `ZELCAGE_DB` | `$XDG_RUNTIME_DIR/zellij-gw/gateway.db` | SQLite 会话注册表路径 |
 | `--plugin-wasm` | `ZELCAGE_PLUGIN_WASM` | 自动探测 `target/wasm32-wasip1/...` | `zellij-bridge-plugin.wasm` 路径 |
 | `--init-bin` | `ZELCAGE_INIT_BIN` | 自动探测同级目录或 `target/` | `zelcage-sandbox-init` 路径 |
 | `--web-dir` | `ZELCAGE_WEB_DIR` | 无 | 前端静态文件目录（提供后开启 SPA 托管） |
-| `--allowed-root` | — | `$HOME`, `/tmp` | 追加允许挂载为 `workspace` 的根目录（可多次指定） |
+| `--workspace-root` | `ZELCAGE_WORKSPACE_ROOT` | `$HOME/.zelcage` | 相对/自动生成 `workspace` 的默认根目录（可自动创建，便于追溯） |
+| `--allowed-root` | — | 仅包含 `workspace-root` | 追加允许挂载为 `workspace` 的根目录（可多次指定） |
+| `--cors-origin` | `ZELCAGE_CORS_ORIGIN` | `*` | 允许跨域访问的浏览器 Origin（可逗号分隔或多次指定；传 `none` 禁用；支持 Private Network Access） |
 | `--oauth2-issuer` | `ZELCAGE_OAUTH2_ISSUER` | 关闭 | 启用 `/mcp` 的 OAuth2 JWT 校验并暴露元数据端点 |
 | `--oauth2-audience` | `ZELCAGE_OAUTH2_AUDIENCE` | — | 启用 OAuth2 时必填，校验 JWT `aud` |
 | `--oauth2-resource-url` | `ZELCAGE_OAUTH2_RESOURCE_URL` | `http://<listen>/mcp` | 写入 RFC 9728 元数据的 `resource` 字段 |
@@ -136,16 +138,16 @@ cd web && pnpm lint && pnpm typecheck && pnpm test:e2e
 ### 使用 Web Dashboard 与共屏终端
 
 1. 启动 Gateway（带 `--web-dir web/dist`）后，浏览器访问 `http://127.0.0.1:7681`。
-2. 输入启动时设置的 Token 登录 Dashboard：
-   * 填写 **Workspace**（例如 `/tmp/my-work`，需已存在或由你预先创建）、可选名称、初始终端行列数与 Cgroup 配额，点击 **Create** 创建沙盒会话。
+2. 默认模式下输入启动首屏显示的随机 Token（若使用 `--no-token` 则无需登录直接进入）登录 Dashboard：
+   * **Workspace** 为可选项：可直接填写相对子目录名（如 `my-work`，自动在 `~/.zelcage/` 下创建），或留空由系统自动生成可追溯目录；填写可选名称、初始终端行列数与 Cgroup 配额后点击 **Create** 创建沙盒会话。
    * 表格实时显示会话状态及 Cgroup 内存、CPU 时间与 PIDs 读数，点击 **Destroy** 可彻底清理会话进程树与 Socket 目录。
 3. 点击表格中的会话 ID 进入 `/session/:session_id`，即可通过 `xterm.js` 实时交互；此时 MCP Agent 对同一会话其他 Pane 的操作不会抢占你的焦点或改变窗口尺寸。
 
 #### 前端开发热重载模式
 
 ```bash
-# 终端 1：启动 Gateway（无需 --web-dir）
-ZELCAGE_TOKEN="replace-with-at-least-16-char-secret" cargo run -p gateway --bin zelcage-gateway
+# 终端 1：启动 Gateway（无需 --web-dir，默认自动生成 Token 或传 --no-token）
+cargo run -p gateway --bin zelcage-gateway -- --no-token
 
 # 终端 2：启动 Vite 开发服务器（自动代理 /api、/mcp、/ws 到 ZELCAGE_GATEWAY）
 cd web && pnpm dev
@@ -153,20 +155,32 @@ cd web && pnpm dev
 
 ### 使用 MCP Server（`/mcp`）
 
-`/mcp` 端点实现 **MCP Streamable HTTP**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
+`/mcp` 端点实现 **MCP Streamable HTTP**（v0.1.3），支持 **Skills over MCP（SEP-2640，`io.modelcontextprotocol/skills`）**、**MCP Resources** 与 **MCP Prompts**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
 
 #### 暴露的 9 个工具
 
 * **会话生命周期**：`create_session`、`close_session`
 * **只读观测（不改视口、不抢焦点）**：`get_topology`、`snapshot`、`screenshot`（PNG / WebP Base64 + 纯文本预览）
 * **交互与执行**：`send_input`（原始文本或控制键如 `Ctrl+c`，不自动回车）、`run_command`（自动换行，默认 `capture_exit_code: false`）、`wait_for`
-* **布局管理**：`action`（`new_pane`、`close_pane`、`new_tab`、`close_tab`、`rename_pane`、`rename_tab`）
+* **布局管理**：`action`（`new_pane` 自动锁定标题、`close_pane`、`new_tab` 支持 `layout` 预设如 `left_right_stack` / `two_col` / `grid_2x2` 或原始 KDL、`close_tab`、`rename_pane`、`rename_tab`）
+
+> **工具描述约定**：共有参数（`session_id`、`tab_id`、`pane_id`、`wait`）在 JSON Schema 中保留精简说明，完整语义与操作示范放在 MCP Prompts 与内嵌 Skills 中；每个工具的独有参数在各自 JSON Schema 中保留详尽说明。
+
+#### Skills over MCP 与 MCP Prompts
+
+* **Skills（`skills/list`、`skills/get`、`resources/directory/read`、`resources/read`）**：
+  * `skill://index.json`：所有内置 Skill 与参考/示例资源的轻量目录索引。
+  * `skill://zelcage-sandbox/SKILL.md`：Zellij 沙盒操作规范、共有参数详解（`references/parameters.md`）、人工可观测/透明工作准则（`references/zellij-observability.md`）与多窗格/交互式 TUI 示例（`examples/multi-pane-dev.md`、`examples/interactive-tui.md`）。
+  * `skill://zelcage-troubleshooting/SKILL.md`：卡死/超时/OOM/断网排障手册及恢复示例（`examples/recover-stuck-pane.md`）。
+* **Prompts（`prompts/list`、`prompts/get`）**：
+  * `zelcage-guide`：完整操作指南与共有参数手册（支持 `focus`: `all | parameters | observability | examples`）。
+  * `zelcage-session-workflow`：生成带命名窗格、前台可见执行的透明沙盒任务执行提示词。
+  * `zelcage-debug-pane`：生成保留历史回滚的窗格诊断与恢复检查单。
 
 #### 快速测试（`curl`）
 
 ```bash
-TOKEN="replace-with-at-least-16-char-secret"
-mkdir -p /tmp/zc-demo
+TOKEN="<启动首屏显示的随机 Token>"
 
 # 列出可用工具
 curl -sS http://127.0.0.1:7681/mcp \
@@ -175,17 +189,18 @@ curl -sS http://127.0.0.1:7681/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 
-# 创建一个沙盒会话
+# 创建一个沙盒会话（相对路径会自动创建于 ~/.zelcage/zc-demo；省略 workspace 则自动生成目录）
 curl -sS http://127.0.0.1:7681/mcp \
   -H "Authorization: Bearer $TOKEN" \
   -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_session","arguments":{"workspace":"/tmp/zc-demo"}}}'
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_session","arguments":{"name":"demo","workspace":"zc-demo"}}}'
 ```
 
 ### HTTP / WebSocket 端点一览
 
 * `GET /healthz`：健康检查（无需鉴权，返回 `ok`）。
+* `GET /api/info`：网关版本与鉴权模式元数据（无需鉴权，返回 `{ "version", "auth_required" }`）。
 * `GET /.well-known/oauth-protected-resource`：启用 OAuth2 时返回 RFC 9728 保护资源元数据（未启用返回 `404`）。
 * `GET / POST /api/sessions`、`GET / DELETE /api/sessions/{id}`：会话分页列表、创建、查询与销毁（需 `Authorization: Bearer <token>`）。
 * `GET /ws/session/{id}`：终端 PTY WebSocket 桥接（通过 `Authorization: Bearer <token>` 或 `Sec-WebSocket-Protocol: zelcage.v1, bearer.<token>` 鉴权）。

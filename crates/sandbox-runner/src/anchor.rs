@@ -42,6 +42,7 @@ pub struct AnchorClient {
     session_id: SessionId,
     // CONCURRENCY: std Mutex guards only O(1) `resize` ioctls; never held across await.
     master: Mutex<Box<dyn MasterPty + Send>>,
+    size: Mutex<TermSize>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     input: mpsc::Sender<Chunk>,
     output: broadcast::Sender<Chunk>,
@@ -143,12 +144,24 @@ impl AnchorClient {
         Ok(Self {
             session_id: session_id.clone(),
             master: Mutex::new(pair.master),
+            size: Mutex::new(size),
             killer: Mutex::new(killer),
             input: in_tx,
             output: out_tx,
             exited: exit_rx,
             threads: vec![reader_thread, writer_thread],
         })
+    }
+
+    /// Last applied PTY dimensions. O(1).
+    pub fn current_size(&self) -> TermSize {
+        self.size.lock().map_or(
+            TermSize {
+                cols: 120,
+                rows: 40,
+            },
+            |g| *g,
+        )
     }
 
     /// New subscriber to the PTY output ring.
@@ -175,7 +188,12 @@ impl AnchorClient {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(pty_err)
+            .map_err(pty_err)?;
+        drop(master);
+        if let Ok(mut guard) = self.size.lock() {
+            *guard = size;
+        }
+        Ok(())
     }
 
     pub fn exited(&self) -> watch::Receiver<bool> {

@@ -2,23 +2,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ValidationError, check_range};
 
-/// Resource and isolation policy of a single session sandbox.
+/// Per-session Linux cgroup v2 and namespace isolation limits applied to the sandboxed Zellij server and all child processes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SandboxPolicy {
-    /// cgroup `MemoryMax` in MiB.
+    /// Hard cgroup v2 `MemoryMax` limit in MiB (128..=1048576, default 2048). Processes exceeding this ceiling may be OOM-killed by the Linux kernel.
     #[serde(default = "d_memory")]
     #[cfg_attr(feature = "schema", schemars(range(min = 128)))]
     pub memory_max_mb: u32,
-    /// cgroup `CPUQuota` in percent of one CPU (200 = two cores).
+    /// cgroup v2 `CPUQuota` in percent of one CPU core (10..=102400, default 200 = two cores).
     #[serde(default = "d_cpu")]
     #[cfg_attr(feature = "schema", schemars(range(min = 10)))]
     pub cpu_quota_percent: u32,
-    /// cgroup `TasksMax`.
+    /// cgroup v2 `TasksMax` cap on concurrent processes and threads inside the sandbox (16..=65536, default 256).
     #[serde(default = "d_tasks")]
     #[cfg_attr(feature = "schema", schemars(range(min = 16)))]
     pub tasks_max: u32,
-    /// When `false` (default) the sandbox gets its own empty network namespace.
+    /// Network isolation toggle (default `false`). When `false`, the sandbox runs in an isolated empty network namespace (`--unshare-net`) with no outbound connectivity; set `true` only when the task explicitly requires network access.
     #[serde(default)]
     pub network_enabled: bool,
 }

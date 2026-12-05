@@ -2,15 +2,17 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any_service, get};
 use axum::{Json, Router, middleware};
 use protocol::SessionId;
 use protocol::tools::CreateSessionInput;
 use serde::{Deserialize, Serialize};
+use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{
@@ -25,19 +27,30 @@ use crate::ws::ws_handler;
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub sessions: Arc<SessionManager>,
-    pub token: BearerToken,
+    pub token: Option<BearerToken>,
+}
+
+#[derive(Debug, Serialize)]
+struct GatewayInfo {
+    version: &'static str,
+    auth_required: bool,
 }
 
 pub fn router(
     sessions: &Arc<SessionManager>,
-    token: BearerToken,
+    token: Option<BearerToken>,
     mcp_auth: McpAuth,
     web_dir: Option<PathBuf>,
+    cors_origins: &[String],
 ) -> Router {
     let state = AppState {
         sessions: Arc::clone(sessions),
         token: token.clone(),
     };
+
+    let info_route = Router::new()
+        .route("/api/info", get(gateway_info))
+        .with_state(state.clone());
 
     let api = Router::new()
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -70,6 +83,7 @@ pub fn router(
 
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .merge(info_route)
         .merge(oauth_routes)
         .merge(api)
         .merge(ws_routes)
@@ -79,7 +93,66 @@ pub fn router(
         let index = dir.join("index.html");
         app = app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
     }
+    if let Some(cors) = build_cors_layer(cors_origins) {
+        // Outer layer so browser `OPTIONS` preflight succeeds without `Authorization`.
+        app = app.layer(cors);
+    }
     app
+}
+
+async fn gateway_info(State(s): State<AppState>) -> Json<GatewayInfo> {
+    Json(GatewayInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        auth_required: s.token.is_some(),
+    })
+}
+
+fn build_cors_layer(cors_origins: &[String]) -> Option<CorsLayer> {
+    let origins: Vec<&str> = cors_origins
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if origins.is_empty() || origins.iter().all(|o| o.eq_ignore_ascii_case("none")) {
+        return None;
+    }
+
+    let base = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("mcp-protocol-version"),
+            header::WWW_AUTHENTICATE,
+        ])
+        .allow_private_network(true)
+        .max_age(Duration::from_secs(600));
+
+    if origins.contains(&"*") {
+        return Some(base.allow_origin(Any));
+    }
+
+    let parsed: Vec<HeaderValue> = origins
+        .into_iter()
+        .filter_map(|origin| match HeaderValue::from_str(origin) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                tracing::warn!(origin, error = %err, "ignoring invalid CORS origin");
+                None
+            }
+        })
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(base.allow_origin(parsed))
 }
 
 #[derive(Debug, Deserialize)]

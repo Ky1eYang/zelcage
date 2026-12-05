@@ -20,7 +20,9 @@ pub struct RunnerConfig {
     pub shell: PathBuf,
     /// systemd slice for session scopes.
     pub slice: String,
-    /// Workspaces must canonicalize to a descendant of one of these roots.
+    /// Base directory for relative and auto-generated session workspaces (default `$HOME/.zelcage`).
+    pub workspace_root: PathBuf,
+    /// Workspaces must canonicalize to a descendant of one of these roots (or inside `workspace_root`).
     pub allowed_workspace_roots: Vec<PathBuf>,
     /// Host paths that must never be exposed (checked against workspaces).
     pub denied_paths: Vec<PathBuf>,
@@ -64,6 +66,9 @@ impl RunnerConfig {
                 .map(|p| h.join(p))
             })
             .collect();
+        let workspace_root = home
+            .as_ref()
+            .map_or_else(|| PathBuf::from("/tmp/zelcage"), |h| h.join(".zelcage"));
         Ok(Self {
             state_root: runtime.join("zellij-gw"),
             zellij_bin: find("zellij")?,
@@ -71,7 +76,8 @@ impl RunnerConfig {
             plugin_wasm,
             shell: PathBuf::from("/bin/bash"),
             slice: "zelcage.slice".into(),
-            allowed_workspace_roots: home.into_iter().chain([PathBuf::from("/tmp")]).collect(),
+            workspace_root: workspace_root.clone(),
+            allowed_workspace_roots: vec![workspace_root],
             denied_paths,
             systemd_run: find("systemd-run")?,
             systemctl: find("systemctl")?,

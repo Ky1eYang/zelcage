@@ -7,7 +7,21 @@ const SessionTerminal = lazy(() =>
 
 export function LazySessionTerminal() {
   return (
-    <Suspense fallback={<p className="p-4">Loading terminal…</p>}>
+    <Suspense
+      fallback={
+        <div className="flex h-full items-center justify-center bg-[var(--bg)] p-6">
+          <div className="mc-frame mc-frame-static px-8 py-6 text-center">
+            <span className="mc-corner mc-corner-tl" aria-hidden="true" />
+            <span className="mc-corner mc-corner-tr" aria-hidden="true" />
+            <span className="mc-corner mc-corner-br" aria-hidden="true" />
+            <span className="mc-corner mc-corner-bl" aria-hidden="true" />
+            <p className="mc-mono text-xs tracking-wider text-[var(--text-2)] uppercase">
+              Loading terminal…
+            </p>
+          </div>
+        </div>
+      }
+    >
       <SessionTerminal />
     </Suspense>
   )

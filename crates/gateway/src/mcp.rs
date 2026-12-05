@@ -1,6 +1,8 @@
 //! MCP Server (`rmcp` over Streamable HTTP at `/mcp`).
 //!
-//! Exposes the 9 v0.1.0 tools from `docs/v0_1/plans/gemini-code-1796369322780.md`.
+//! Exposes the 9 tools plus SEP-2640 Skills (`io.modelcontextprotocol/skills`),
+//! MCP Resources (`skill://...`), and MCP Prompts (`zelcage-guide`,
+//! `zelcage-session-workflow`, `zelcage-debug-pane`).
 //! There is intentionally NO `attach` tool: every tool addresses a session
 //! statelessly by `session_id`.
 
@@ -13,8 +15,12 @@ use protocol::tools::{
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetSkillRequestParams, GetSkillResult, Implementation, JsonObject,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
+    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::service::{RequestContext, RoleServer};
@@ -25,7 +31,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
+use crate::prompts;
 use crate::session::{GatewayError, SessionManager};
+use crate::skills::EmbeddedSkillCatalog;
 
 #[derive(Debug, Clone)]
 pub struct ZelcageMcp {
@@ -64,52 +72,103 @@ fn schema_for<T: JsonSchema>() -> Arc<JsonObject> {
 }
 
 fn tool_defs() -> Vec<Tool> {
+    let ro = || {
+        ToolAnnotations::new()
+            .read_only(true)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(false)
+    };
+    let rw_non_destructive = || {
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(false)
+            .idempotent(false)
+            .open_world(false)
+    };
+
     vec![
         Tool::new(
             "create_session",
-            "Create a sandboxed Zellij session and return session_id with initial tab_id/pane_id.",
+            "Create an isolated Linux + headless Zellij session backed by a read-write workspace (relative to `~/.zelcage` or auto-created when omitted), returning `session_id`, resolved `workspace`, and the initial `tab_id`/`pane_id`. Pass a descriptive `name` so human co-viewers can identify the session in the Web Dashboard. Full parameter semantics & workflow rules: see the `zelcage-guide` prompt or `skill://zelcage-sandbox/SKILL.md`.",
             schema_for::<CreateSessionInput>(),
-        ),
+        )
+        .with_title("Create Sandboxed Zellij Session")
+        .with_annotations(rw_non_destructive()),
         Tool::new(
             "close_session",
-            "Destroy the session's cgroup process tree and clean up its socket directory and registry entry.",
+            "Idempotently destroy a session's cgroup process tree, Zellij server, socket directory, and registry entry. Leave sessions open when human co-viewers still need to inspect terminal output unless teardown is requested.",
             schema_for::<SessionRef>(),
+        )
+        .with_title("Close Sandbox Session")
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(false),
         ),
         Tool::new(
             "get_topology",
-            "List all tabs and terminal panes (ID, title, geometry, focus, exit status) in a session.",
+            "Read-only snapshot of all Zellij tabs and terminal panes (`tab_id`, `pane_id`, `title`, geometry, `is_focused`, `exited`, `exit_status`) in a session. Call this before mutating an existing session so you respect human focus (`is_focused`) and never target exited panes.",
             schema_for::<SessionRef>(),
-        ),
+        )
+        .with_title("Get Session Topology")
+        .with_annotations(ro()),
         Tool::new(
             "snapshot",
-            "Read-only plain-text (or ANSI) pane contents and scrollback without changing viewport or focus.",
+            "Strictly read-only pane text (or ANSI) capture without resizing the viewport or changing focus. Returns current visible screen lines (or up to `lines` trailing scrollback lines) with `cols`, `rows`, and optional `cursor`.",
             schema_for::<SnapshotInput>(),
-        ),
+        )
+        .with_title("Read Pane Text Snapshot")
+        .with_annotations(ro()),
         Tool::new(
             "screenshot",
-            "Read-only rasterized PNG/WebP screenshot (Base64) of a pane with optional text preview.",
+            "Strictly read-only rasterized PNG/WebP screenshot (returned as Base64 structured JSON + MCP image block) with optional `text_preview`, without resizing the viewport or moving human focus. Ideal for verifying TUIs, ANSI colors, and visual layout.",
             schema_for::<ScreenshotInput>(),
-        ),
+        )
+        .with_title("Capture Pane Screenshot")
+        .with_annotations(ro()),
         Tool::new(
             "send_input",
-            "Send interactive text or key sequences (without implicit Enter) to a pane without moving human focus.",
+            "Write raw UTF-8 `text` and/or named `keys` directly to a pane by `pane_id` without moving human focus and without appending an implicit newline. Use for interactive TUIs, REPLs, prompts, and control signals (e.g. `Ctrl+c`). Full `wait` and `keys` semantics: see `zelcage-guide` prompt.",
             schema_for::<SendInputInput>(),
-        ),
+        )
+        .with_title("Send Raw Input or Keys to Pane")
+        .with_annotations(rw_non_destructive()),
         Tool::new(
             "run_command",
-            "Execute a shell command in a pane (appends newline) and return a snapshot per wait strategy.",
+            "Execute a shell command visibly in the addressed pane (appends newline) without moving human focus, then wait and return a `SnapshotData`. Keep commands foreground and observable—avoid stealth redirects (`nohup ... >/dev/null 2>&1 &`) or clearing screen (`clear`/`reset`). Leave `capture_exit_code: false` inside TUIs/REPLs. Shared `session_id`/`pane_id`/`wait` details: see `zelcage-guide` prompt.",
             schema_for::<RunCommandInput>(),
+        )
+        .with_title("Run Command Visibly in Pane")
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(true),
         ),
         Tool::new(
             "action",
-            "Execute low-frequency layout operations (new_pane, close_pane, new_tab, close_tab, rename_pane, rename_tab).",
+            "Perform low-frequency Zellij layout operations (`new_pane`, `close_pane`, `new_tab`, `close_tab`, `rename_pane`, `rename_tab`). `new_pane` splits without stealing human focus (`--no-focus`) and locks its `name` stickily; `new_tab` supports `layout` presets (`single`, `two_col`, `left_right_stack`, `grid_2x2`) or raw KDL to build multi-pane tabs in one call. Always set descriptive `name` labels so human co-viewers can follow your work across panes.",
             schema_for::<ActionInput>(),
+        )
+        .with_title("Manage Zellij Panes and Tabs")
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(false)
+                .open_world(false),
         ),
         Tool::new(
             "wait_for",
-            "Wait without sending input until a pane becomes idle, matches a regex, or hits timeout_ms.",
+            "Passively wait without sending input until a pane becomes `idle`, matches a `regex`, or hits `timeout_ms`, returning a `SnapshotData` with `wait_status` and `elapsed_ms`. Shared `wait` semantics: see `zelcage-guide` prompt.",
             schema_for::<WaitForInput>(),
-        ),
+        )
+        .with_title("Wait for Pane Idle or Regex")
+        .with_annotations(ro()),
     ]
 }
 
@@ -139,13 +198,94 @@ fn map_err(e: GatewayError) -> McpError {
 
 impl ServerHandler for ZelcageMcp {
     fn get_info(&self) -> ServerConfig {
-        let mut cfg = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut cfg = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .enable_resources()
+                .enable_skills_with_directory_read()
+                .build(),
+        );
         cfg.server_info = Implementation::new("zelcage", env!("CARGO_PKG_VERSION"));
         cfg.instructions = Some(
-            "Stateless Zellij sandbox orchestration. Call create_session first, then address panes by session_id + pane_id."
-                .to_owned(),
+            concat!(
+                "Stateless Zellij sandbox orchestration (v",
+                env!("CARGO_PKG_VERSION"),
+                "). There is NO attach tool: call `create_session` (or `get_topology`) and address panes directly via `session_id` + `pane_id` without moving human focus. Keep all work transparent and observable to human co-viewers (name sessions/tabs/panes, use `action(op=\"new_tab\", layout=...)` for multi-pane layouts, run commands visibly in foreground panes, avoid silent background redirects or `clear`). Read prompt `zelcage-guide` or skill `skill://zelcage-sandbox/SKILL.md` (`skills/list` + `resources/read`) for shared parameter details (`session_id`, `tab_id`, `pane_id`, `wait`, `keys`) and worked examples."
+            )
+            .to_owned(),
         );
         cfg
+    }
+
+    fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(prompts::list_prompts()))
+    }
+
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<GetPromptResponse, McpError>> + Send + '_ {
+        std::future::ready(prompts::get_prompt(request).map(Into::into))
+    }
+
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(EmbeddedSkillCatalog::global().list_resources()))
+    }
+
+    fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, McpError>> + Send + '_
+    {
+        std::future::ready(Ok(EmbeddedSkillCatalog::global().list_resource_templates()))
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, McpError>> + Send + '_ {
+        std::future::ready(
+            EmbeddedSkillCatalog::global()
+                .read_resource(&request.uri)
+                .map(Into::into),
+        )
+    }
+
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListSkillsResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(EmbeddedSkillCatalog::global().list_skills()))
+    }
+
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<GetSkillResult, McpError>> + Send + '_ {
+        std::future::ready(EmbeddedSkillCatalog::global().get_skill(&request.uri))
+    }
+
+    fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ReadResourceDirectoryResult, McpError>> + Send + '_
+    {
+        std::future::ready(EmbeddedSkillCatalog::global().read_resource_directory(&request.uri))
     }
 
     fn list_tools(

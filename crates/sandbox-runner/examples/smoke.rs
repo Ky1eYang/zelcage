@@ -27,9 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let plugin = root.join("target/wasm32-wasip1/release-wasm/zellij-bridge-plugin.wasm");
     let init = root.join("target/debug/zelcage-sandbox-init");
-    let workspace = std::env::args()
-        .nth(1)
-        .context("usage: smoke <workspace>")?;
+    let workspace = std::env::args().nth(1).unwrap_or_else(|| "smoke".into());
 
     let cfg = RunnerConfig::discover(plugin.canonicalize()?, init.canonicalize()?)?;
     let runner = SandboxRunner::new(cfg);

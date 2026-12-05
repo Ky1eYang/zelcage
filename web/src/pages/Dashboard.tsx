@@ -1,15 +1,34 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
-import { Link } from 'react-router'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate } from 'react-router'
+import {
+  CommandDialog,
+  FrameReveal,
+  HatchDivider,
+  SectionRuler,
+  StableLabel,
+  ThemeToggle,
+} from '../components/BlueprintPrimitives.tsx'
 import {
   clearToken,
   createSession,
   deleteSession,
+  getGatewayInfo,
   getToken,
   listSessions,
   setToken,
   type CgroupStats,
+  type SessionSummary,
 } from '../lib/api.ts'
+import { useTheme } from '../lib/theme.ts'
+
+const RULER_SECTIONS = [
+  { id: 'overview', index: '00', title: 'Overview' },
+  { id: 'create-session', index: '01', title: 'Create Session' },
+  { id: 'active-sessions', index: '02', title: 'Sessions' },
+] as const
+
+const CREATE_LABELS = ['Create', 'Creating…'] as const
 
 function formatMem(stats: CgroupStats | null): string {
   if (!stats) return '—'
@@ -24,19 +43,42 @@ function formatCpu(stats: CgroupStats | null): string {
   return `${(stats.cpu_usage_usec / 1_000_000).toFixed(2)} s`
 }
 
+function stateVisual(state: SessionSummary['state']): { color: string; symbol: string } {
+  switch (state) {
+    case 'running':
+      return { color: 'var(--allow)', symbol: '●' }
+    case 'starting':
+      return { color: 'var(--warn)', symbol: '◐' }
+    case 'closing':
+      return { color: 'var(--deny)', symbol: '○' }
+  }
+}
+
 /** Session list with keyset pagination; polling interval ≥ 1s (AGENTS.md §5). */
 export function Dashboard() {
   const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const { setPreference } = useTheme()
   const [cursors, setCursors] = useState<(string | null)[]>([null])
   const after = cursors[cursors.length - 1] ?? null
   const [hasToken, setHasToken] = useState(() => getToken() !== null)
+  const [cmdOpen, setCmdOpen] = useState(false)
+
+  const { data: info, isPending: infoPending } = useQuery({
+    queryKey: ['gateway-info'],
+    queryFn: ({ signal }) => getGatewayInfo(signal),
+    staleTime: 60_000,
+    retry: false,
+  })
+  const authRequired = info?.auth_required ?? true
+  const canAccess = !authRequired || hasToken
 
   const { data, error, isPending } = useQuery({
     queryKey: ['sessions', after],
     queryFn: ({ signal }) => listSessions(after, signal),
     refetchInterval: 2000,
     placeholderData: keepPreviousData,
-    enabled: hasToken,
+    enabled: canAccess,
   })
 
   const createMut = useMutation({
@@ -53,247 +95,610 @@ export function Dashboard() {
     },
   })
 
-  if (!hasToken) {
+  useEffect(() => {
+    if (!canAccess) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [canAccess])
+
+  if (!hasToken && infoPending) {
     return (
-      <form
-        className="mx-auto mt-24 flex max-w-sm flex-col gap-3 rounded border border-slate-200 p-6 shadow-sm"
-        action={(form) => {
-          const token = form.get('token')
-          if (typeof token === 'string' && token.length > 0) {
-            setToken(token)
-            setHasToken(true)
-          }
-        }}
-      >
-        <h1 className="text-xl font-semibold">zelcage</h1>
-        <input
-          name="token"
-          type="password"
-          placeholder="Gateway token"
-          className="rounded border px-3 py-2"
-        />
-        <button className="rounded bg-slate-900 px-3 py-2 text-white">Sign in</button>
-      </form>
+      <div className="flex min-h-full items-center justify-center bg-[var(--bg)] p-6">
+        <div className="mc-frame mc-frame-static px-8 py-6 text-center">
+          <span className="mc-corner mc-corner-tl" aria-hidden="true" />
+          <span className="mc-corner mc-corner-tr" aria-hidden="true" />
+          <span className="mc-corner mc-corner-br" aria-hidden="true" />
+          <span className="mc-corner mc-corner-bl" aria-hidden="true" />
+          <p className="mc-mono text-xs tracking-wider text-[var(--text-2)] uppercase">
+            Connecting…
+          </p>
+        </div>
+      </div>
     )
   }
 
+  if (!canAccess) {
+    return (
+      <div className="flex min-h-full flex-col bg-[var(--bg)]">
+        <header className="mc-header">
+          <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-2.5">
+            <span className="mc-mono text-xs tracking-widest text-[var(--text-2)] uppercase">
+              zelcage // gateway
+            </span>
+            <ThemeToggle compact />
+          </div>
+        </header>
+
+        <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-6 py-12">
+          <FrameReveal label="AUTH 00" innerClassName="p-6 sm:p-8">
+            <form
+              className="flex flex-col gap-4"
+              action={(form) => {
+                const token = form.get('token')
+                if (typeof token === 'string' && token.length > 0) {
+                  setToken(token)
+                  setHasToken(true)
+                }
+              }}
+            >
+              <div>
+                <p className="mc-mono text-[11px] tracking-widest text-[var(--text-3)] uppercase">
+                  Sandboxed Zellij Console
+                </p>
+                <h1 className="mt-1 text-2xl font-medium text-[var(--text)]">zelcage</h1>
+                <p className="mt-1 text-sm text-[var(--text-2)]">
+                  Enter your gateway bearer token to inspect sessions and attach terminals.
+                </p>
+              </div>
+
+              <label className="flex flex-col gap-1.5 text-xs text-[var(--text-2)]">
+                <span className="mc-mono uppercase tracking-wider">Gateway Token</span>
+                <input
+                  name="token"
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  placeholder="Gateway token"
+                  className="mc-input w-full"
+                />
+              </label>
+
+              <button type="submit" className="mc-btn mc-btn-primary w-full">
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Sign in
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+            </form>
+          </FrameReveal>
+        </main>
+      </div>
+    )
+  }
+
+  const sessions = data?.items ?? []
+  const runningCount = sessions.filter((s) => s.state === 'running').length
+  const totalMemMiB = sessions.reduce(
+    (sum, s) => sum + (s.stats ? s.stats.memory_current / (1024 * 1024) : 0),
+    0,
+  )
+  const totalPids = sessions.reduce((sum, s) => sum + (s.stats ? s.stats.pids_current : 0), 0)
+
+  const commandItems = [
+    ...RULER_SECTIONS.map((s) => ({
+      id: `section-${s.id}`,
+      label: `Jump to ${s.index} ${s.title}`,
+      meta: `#${s.id}`,
+      onSelect: () => {
+        document.getElementById(s.id)?.scrollIntoView({ behavior: 'smooth' })
+      },
+    })),
+    ...sessions.map((s) => ({
+      id: `session-${s.session_id}`,
+      label: `Attach ${s.name ?? s.session_id.slice(0, 12)}`,
+      meta: `${s.state} · ${s.session_id.slice(0, 8)}`,
+      onSelect: () => {
+        void navigate(`/session/${s.session_id}`)
+      },
+    })),
+    {
+      id: 'theme-light',
+      label: 'Appearance: Light (Ivory)',
+      meta: 'theme',
+      onSelect: () => setPreference('light'),
+    },
+    {
+      id: 'theme-dark',
+      label: 'Appearance: Dark (Charcoal)',
+      meta: 'theme',
+      onSelect: () => setPreference('dark'),
+    },
+    {
+      id: 'theme-system',
+      label: 'Appearance: Follow System',
+      meta: 'theme',
+      onSelect: () => setPreference('system'),
+    },
+  ]
+
   return (
-    <main className="mx-auto max-w-6xl space-y-6 p-6">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold">zelcage Sessions</h1>
-          <p className="text-sm text-slate-500">Sandboxed Zellij instances & live cgroup metrics</p>
+    <div className="min-h-full bg-[var(--bg)] text-[var(--text)]">
+      <header className="mc-header">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-6 py-2.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="mc-mono text-xs font-medium tracking-widest text-[var(--text)] uppercase">
+              zelcage
+            </span>
+            <span className="hidden text-[var(--border-strong)] sm:inline" aria-hidden="true">
+              /
+            </span>
+            <span className="mc-mono hidden truncate text-xs text-[var(--text-3)] sm:inline">
+              {info?.version ? `v${info.version}` : 'gateway'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              className="mc-btn mc-btn-compact hidden sm:inline-flex"
+              title="Open command palette (Ctrl+K / ⌘K)"
+            >
+              <span className="mc-bracket-glyph" aria-hidden="true">
+                [
+              </span>
+              ⌘K
+              <span className="mc-bracket-glyph" aria-hidden="true">
+                ]
+              </span>
+            </button>
+
+            <ThemeToggle compact />
+
+            {authRequired ? (
+              <button
+                type="button"
+                className="mc-btn mc-btn-compact"
+                onClick={() => {
+                  clearToken()
+                  setHasToken(false)
+                }}
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Sign out
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+            ) : (
+              <span
+                className="mc-mono inline-flex min-h-[1.875rem] items-center gap-1.5 border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs"
+                style={{ color: 'var(--allow)' }}
+              >
+                <span aria-hidden="true">●</span>
+                No-token mode
+              </span>
+            )}
+          </div>
         </div>
-        <button
-          type="button"
-          className="rounded border px-3 py-1 text-sm text-slate-600 hover:bg-slate-50"
-          onClick={() => {
-            clearToken()
-            setHasToken(false)
-          }}
-        >
-          Sign out
-        </button>
       </header>
 
-      <section className="rounded border border-slate-200 bg-slate-50 p-4">
-        <h2 className="mb-3 text-sm font-semibold text-slate-700">Create Session</h2>
-        <form
-          className="grid grid-cols-1 gap-3 sm:grid-cols-6"
-          action={(form) => {
-            const workspace = String(form.get('workspace') ?? '').trim()
-            const name = String(form.get('name') ?? '').trim()
-            const cols = Number(form.get('cols') ?? 120)
-            const rows = Number(form.get('rows') ?? 40)
-            const memory = Number(form.get('memory_max_mb') ?? 2048)
-            const cpu = Number(form.get('cpu_quota_percent') ?? 200)
-            const tasks = Number(form.get('tasks_max') ?? 256)
-            const networkEnabled = form.get('network_enabled') === 'on'
-            if (!workspace) return
-            createMut.mutate({
-              workspace,
-              ...(name ? { name } : {}),
-              initial_cols: Number.isFinite(cols) ? cols : 120,
-              initial_rows: Number.isFinite(rows) ? rows : 40,
-              sandbox_policy: {
-                memory_max_mb: Number.isFinite(memory) ? memory : 2048,
-                cpu_quota_percent: Number.isFinite(cpu) ? cpu : 200,
-                tasks_max: Number.isFinite(tasks) ? tasks : 256,
-                network_enabled: networkEnabled,
-              },
-            })
-          }}
-        >
-          <input
-            name="workspace"
-            required
-            placeholder="/tmp/workspace"
-            aria-label="Workspace"
-            className="rounded border bg-white px-2.5 py-1.5 text-sm sm:col-span-2"
-          />
-          <input
-            name="name"
-            placeholder="Name (optional)"
-            aria-label="Name"
-            className="rounded border bg-white px-2.5 py-1.5 text-sm"
-          />
-          <input
-            name="cols"
-            type="number"
-            defaultValue={120}
-            min={40}
-            max={300}
-            aria-label="Cols"
-            title="Initial columns"
-            className="rounded border bg-white px-2.5 py-1.5 text-sm"
-          />
-          <input
-            name="rows"
-            type="number"
-            defaultValue={40}
-            min={12}
-            max={120}
-            aria-label="Rows"
-            title="Initial rows"
-            className="rounded border bg-white px-2.5 py-1.5 text-sm"
-          />
-          <button
-            type="submit"
-            disabled={createMut.isPending}
-            className="rounded bg-slate-900 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-          >
-            {createMut.isPending ? 'Creating…' : 'Create'}
-          </button>
-          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 sm:col-span-6">
-            <label className="flex items-center gap-1">
-              Mem (MiB)
-              <input
-                name="memory_max_mb"
-                type="number"
-                defaultValue={2048}
-                min={128}
-                className="w-20 rounded border bg-white px-1.5 py-0.5"
+      <SectionRuler sections={RULER_SECTIONS} />
+
+      <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
+        <section id="overview" className="space-y-5">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div className="min-w-0">
+              <p className="mc-mono text-xs tracking-widest text-[var(--text-3)] uppercase">
+                00 // Sandbox Control Surface
+              </p>
+              <h1 className="mt-1 text-3xl font-medium text-[var(--text)] sm:text-4xl">
+                zelcage Sessions
+              </h1>
+              <p className="mt-1.5 max-w-[62ch] text-sm text-[var(--text-2)]">
+                Sandboxed Zellij instances &amp; live cgroup metrics
+              </p>
+            </div>
+            <div className="mc-mono flex items-center gap-2 text-xs text-[var(--text-3)]">
+              <span
+                className="inline-block h-2 w-2"
+                style={{ backgroundColor: 'var(--allow)' }}
+                aria-hidden="true"
               />
-            </label>
-            <label className="flex items-center gap-1">
-              CPU %
-              <input
-                name="cpu_quota_percent"
-                type="number"
-                defaultValue={200}
-                min={10}
-                className="w-20 rounded border bg-white px-1.5 py-0.5"
-              />
-            </label>
-            <label className="flex items-center gap-1">
-              Tasks
-              <input
-                name="tasks_max"
-                type="number"
-                defaultValue={256}
-                min={16}
-                className="w-20 rounded border bg-white px-1.5 py-0.5"
-              />
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input name="network_enabled" type="checkbox" />
-              Enable network
-            </label>
+              <span>POLLING 2.0s</span>
+            </div>
           </div>
-        </form>
-        {createMut.error && <p className="mt-2 text-sm text-red-600">{createMut.error.message}</p>}
-      </section>
 
-      {isPending && <p className="text-sm text-slate-500">Loading…</p>}
-      {error && <p className="text-sm text-red-600">{error.message}</p>}
-      {deleteMut.error && <p className="text-sm text-red-600">{deleteMut.error.message}</p>}
+          <FrameReveal label="FRAME 00 · TELEMETRY" delayMs={0}>
+            <div className="mc-kpi-grid">
+              <div className="mc-kpi-cell">
+                <p className="mc-mono text-[11px] tracking-wider text-[var(--text-3)] uppercase">
+                  Sessions
+                </p>
+                <p className="mc-mono mc-tabular mt-1 text-2xl font-medium text-[var(--text)]">
+                  {sessions.length}
+                </p>
+              </div>
+              <div className="mc-kpi-cell">
+                <p className="mc-mono text-[11px] tracking-wider text-[var(--text-3)] uppercase">
+                  Running
+                </p>
+                <p
+                  className="mc-mono mc-tabular mt-1 text-2xl font-medium"
+                  style={{ color: runningCount > 0 ? 'var(--allow)' : 'var(--text)' }}
+                >
+                  {runningCount}
+                </p>
+              </div>
+              <div className="mc-kpi-cell">
+                <p className="mc-mono text-[11px] tracking-wider text-[var(--text-3)] uppercase">
+                  Memory Footprint
+                </p>
+                <p className="mc-mono mc-tabular mt-1 text-2xl font-medium text-[var(--text)]">
+                  {totalMemMiB.toFixed(1)}{' '}
+                  <span className="text-xs font-normal text-[var(--text-3)]">MiB</span>
+                </p>
+              </div>
+              <div className="mc-kpi-cell">
+                <p className="mc-mono text-[11px] tracking-wider text-[var(--text-3)] uppercase">
+                  Active PIDs
+                </p>
+                <p className="mc-mono mc-tabular mt-1 text-2xl font-medium text-[var(--text)]">
+                  {totalPids}
+                </p>
+              </div>
+            </div>
+          </FrameReveal>
+        </section>
 
-      <div className="overflow-x-auto rounded border border-slate-200">
-        <table className="w-full text-left text-sm">
-          <thead className="bg-slate-50 text-xs text-slate-600 uppercase">
-            <tr className="border-b">
-              <th className="px-3 py-2">Session</th>
-              <th className="px-3 py-2">Name</th>
-              <th className="px-3 py-2">Workspace</th>
-              <th className="px-3 py-2">State</th>
-              <th className="px-3 py-2">Memory</th>
-              <th className="px-3 py-2">CPU Time</th>
-              <th className="px-3 py-2">PIDs</th>
-              <th className="px-3 py-2 text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data?.items.length === 0 && (
-              <tr>
-                <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
-                  No active sessions
-                </td>
-              </tr>
-            )}
-            {data?.items.map((s) => (
-              <tr
-                key={s.session_id}
-                data-session-id={s.session_id}
-                className="border-b last:border-b-0"
+        <HatchDivider />
+
+        <FrameReveal
+          id="create-session"
+          label="FRAME 01 · PROVISION"
+          delayMs={120}
+          innerClassName="p-5 sm:p-6"
+        >
+          <div className="mb-4 flex items-baseline justify-between gap-2">
+            <h2 className="text-lg font-medium text-[var(--text)]">Create Session</h2>
+            <span className="mc-mono text-[11px] text-[var(--text-3)]">cgroup v2 isolated</span>
+          </div>
+
+          <form
+            className="space-y-4"
+            action={(form) => {
+              const workspace = String(form.get('workspace') ?? '').trim()
+              const name = String(form.get('name') ?? '').trim()
+              const cols = Number(form.get('cols') ?? 120)
+              const rows = Number(form.get('rows') ?? 40)
+              const memory = Number(form.get('memory_max_mb') ?? 2048)
+              const cpu = Number(form.get('cpu_quota_percent') ?? 200)
+              const tasks = Number(form.get('tasks_max') ?? 256)
+              const networkEnabled = form.get('network_enabled') === 'on'
+              createMut.mutate({
+                ...(workspace ? { workspace } : {}),
+                ...(name ? { name } : {}),
+                initial_cols: Number.isFinite(cols) ? cols : 120,
+                initial_rows: Number.isFinite(rows) ? rows : 40,
+                sandbox_policy: {
+                  memory_max_mb: Number.isFinite(memory) ? memory : 2048,
+                  cpu_quota_percent: Number.isFinite(cpu) ? cpu : 200,
+                  tasks_max: Number.isFinite(tasks) ? tasks : 256,
+                  network_enabled: networkEnabled,
+                },
+              })
+            }}
+          >
+            <div className="mc-form-grid">
+              <label className="flex min-w-0 flex-col gap-1 text-xs text-[var(--text-2)]">
+                <span className="mc-mono text-[11px] tracking-wider uppercase">Workspace</span>
+                <input
+                  name="workspace"
+                  placeholder="Workspace subdir (optional, e.g. my-app)"
+                  aria-label="Workspace"
+                  className="mc-input w-full"
+                />
+              </label>
+
+              <label className="flex min-w-0 flex-col gap-1 text-xs text-[var(--text-2)]">
+                <span className="mc-mono text-[11px] tracking-wider uppercase">Name</span>
+                <input
+                  name="name"
+                  placeholder="Name (optional)"
+                  aria-label="Name"
+                  className="mc-input w-full"
+                />
+              </label>
+
+              <label
+                className="flex min-w-0 flex-col gap-1 text-xs text-[var(--text-2)]"
+                data-error="Enter a column count from 40 to 300."
               >
-                <td className="px-3 py-2 font-mono">
-                  <Link className="text-blue-700 underline" to={`/session/${s.session_id}`}>
-                    {s.session_id.slice(0, 12)}
-                  </Link>
-                </td>
-                <td className="px-3 py-2">{s.name ?? '—'}</td>
-                <td className="px-3 py-2 font-mono text-xs">{s.workspace}</td>
-                <td className="px-3 py-2">
-                  <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium">
-                    {s.state}
-                  </span>
-                </td>
-                <td className="px-3 py-2 font-mono text-xs" data-testid="cell-memory">
-                  {formatMem(s.stats)}
-                </td>
-                <td className="px-3 py-2 font-mono text-xs" data-testid="cell-cpu">
-                  {formatCpu(s.stats)}
-                </td>
-                <td className="px-3 py-2 font-mono text-xs" data-testid="cell-pids">
-                  {s.stats ? s.stats.pids_current : '—'}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  <button
-                    type="button"
-                    disabled={deleteMut.isPending}
-                    className="rounded border border-red-200 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-40"
-                    onClick={() => deleteMut.mutate(s.session_id)}
-                  >
-                    Destroy
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                <span className="mc-mono text-[11px] tracking-wider uppercase">Cols</span>
+                <input
+                  name="cols"
+                  type="number"
+                  defaultValue={120}
+                  min={40}
+                  max={300}
+                  aria-label="Cols"
+                  title="Initial columns"
+                  className="mc-input mc-mono mc-tabular w-full"
+                />
+              </label>
 
-      <div className="flex gap-2">
-        <button
-          type="button"
-          className="rounded border px-3 py-1 text-sm disabled:opacity-40"
-          disabled={cursors.length <= 1}
-          onClick={() => setCursors((c) => c.slice(0, -1))}
-        >
-          Prev
-        </button>
-        <button
-          type="button"
-          className="rounded border px-3 py-1 text-sm disabled:opacity-40"
-          disabled={!data?.next_cursor}
-          onClick={() => {
-            const next = data?.next_cursor
-            if (next) setCursors((c) => [...c, next])
-          }}
-        >
-          Next
-        </button>
-      </div>
-    </main>
+              <label
+                className="flex min-w-0 flex-col gap-1 text-xs text-[var(--text-2)]"
+                data-error="Enter a row count from 12 to 120."
+              >
+                <span className="mc-mono text-[11px] tracking-wider uppercase">Rows</span>
+                <input
+                  name="rows"
+                  type="number"
+                  defaultValue={40}
+                  min={12}
+                  max={120}
+                  aria-label="Rows"
+                  title="Initial rows"
+                  className="mc-input mc-mono mc-tabular w-full"
+                />
+              </label>
+
+              <button
+                type="submit"
+                disabled={createMut.isPending}
+                className="mc-btn mc-btn-primary w-full sm:w-auto"
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                <StableLabel
+                  active={createMut.isPending ? 'Creating…' : 'Create'}
+                  options={CREATE_LABELS}
+                />
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+            </div>
+
+            <details open className="mc-details">
+              <summary>
+                <span className="mc-details-caret" aria-hidden="true">
+                  ▸
+                </span>
+                <span>SANDBOX POLICY LIMITS</span>
+              </summary>
+              <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-[var(--text-2)]">
+                <label
+                  className="flex items-center gap-2"
+                  data-error="Enter a memory limit of at least 128 MiB."
+                >
+                  <span className="mc-mono">Mem (MiB)</span>
+                  <input
+                    name="memory_max_mb"
+                    type="number"
+                    defaultValue={2048}
+                    min={128}
+                    className="mc-input mc-mono mc-tabular min-h-8 w-24 py-1 text-xs"
+                  />
+                </label>
+                <label
+                  className="flex items-center gap-2"
+                  data-error="Enter a CPU quota of at least 10%."
+                >
+                  <span className="mc-mono">CPU %</span>
+                  <input
+                    name="cpu_quota_percent"
+                    type="number"
+                    defaultValue={200}
+                    min={10}
+                    className="mc-input mc-mono mc-tabular min-h-8 w-20 py-1 text-xs"
+                  />
+                </label>
+                <label
+                  className="flex items-center gap-2"
+                  data-error="Enter a task limit of at least 16."
+                >
+                  <span className="mc-mono">Tasks</span>
+                  <input
+                    name="tasks_max"
+                    type="number"
+                    defaultValue={256}
+                    min={16}
+                    className="mc-input mc-mono mc-tabular min-h-8 w-20 py-1 text-xs"
+                  />
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    name="network_enabled"
+                    type="checkbox"
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                  <span className="mc-mono">Enable network</span>
+                </label>
+              </div>
+            </details>
+          </form>
+
+          {createMut.error ? (
+            <p className="mc-mono mt-3 text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {createMut.error.message}
+            </p>
+          ) : null}
+        </FrameReveal>
+
+        <HatchDivider />
+
+        <div className="space-y-3">
+          {isPending ? (
+            <p className="mc-mono text-xs text-[var(--text-3)]">Loading sessions…</p>
+          ) : null}
+          {error ? (
+            <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {error.message}
+            </p>
+          ) : null}
+          {deleteMut.error ? (
+            <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {deleteMut.error.message}
+            </p>
+          ) : null}
+
+          <FrameReveal id="active-sessions" label="FRAME 02 · ACTIVE SESSIONS" delayMs={240}>
+            <div
+              className="mc-scroll-pane overflow-x-auto"
+              tabIndex={0}
+              role="region"
+              aria-label="Active sessions"
+            >
+              <table className="mc-table">
+                <thead>
+                  <tr>
+                    <th>Session</th>
+                    <th>Name</th>
+                    <th>Workspace</th>
+                    <th>State</th>
+                    <th>Memory</th>
+                    <th>CPU Time</th>
+                    <th>PIDs</th>
+                    <th className="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sessions.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={8}
+                        className="mc-mono px-4 py-10 text-center text-xs text-[var(--text-3)]"
+                      >
+                        No active sessions
+                      </td>
+                    </tr>
+                  ) : null}
+                  {sessions.map((s) => {
+                    const visual = stateVisual(s.state)
+                    return (
+                      <tr key={s.session_id} data-session-id={s.session_id}>
+                        <td className="mc-mono text-xs">
+                          <Link
+                            className="font-medium underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:decoration-[var(--accent)]"
+                            style={{ color: 'var(--accent)' }}
+                            to={`/session/${s.session_id}`}
+                          >
+                            {s.session_id.slice(0, 12)}
+                          </Link>
+                        </td>
+                        <td className="max-w-[14rem] truncate text-[var(--text)]">
+                          {s.name ?? <span className="text-[var(--text-3)]">—</span>}
+                        </td>
+                        <td className="mc-mono max-w-[18rem] truncate text-xs text-[var(--text-2)]">
+                          {s.workspace}
+                        </td>
+                        <td>
+                          <span
+                            className="mc-mono inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs"
+                            style={{ color: visual.color }}
+                          >
+                            <span aria-hidden="true">{visual.symbol}</span>
+                            {s.state}
+                          </span>
+                        </td>
+                        <td
+                          className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]"
+                          data-testid="cell-memory"
+                        >
+                          {formatMem(s.stats)}
+                        </td>
+                        <td
+                          className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]"
+                          data-testid="cell-cpu"
+                        >
+                          {formatCpu(s.stats)}
+                        </td>
+                        <td
+                          className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]"
+                          data-testid="cell-pids"
+                        >
+                          {s.stats ? s.stats.pids_current : '—'}
+                        </td>
+                        <td className="text-right">
+                          <button
+                            type="button"
+                            disabled={deleteMut.isPending}
+                            className="mc-btn mc-btn-danger mc-btn-compact"
+                            onClick={() => deleteMut.mutate(s.session_id)}
+                          >
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              [
+                            </span>
+                            Destroy
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              ]
+                            </span>
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </FrameReveal>
+
+          <div className="flex items-center justify-between pt-1">
+            <span className="mc-mono mc-tabular text-xs text-[var(--text-3)]">
+              PAGE {String(cursors.length).padStart(2, '0')}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="mc-btn mc-btn-compact"
+                disabled={cursors.length <= 1}
+                onClick={() => setCursors((c) => c.slice(0, -1))}
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Prev
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+              <button
+                type="button"
+                className="mc-btn mc-btn-compact"
+                disabled={!data?.next_cursor}
+                onClick={() => {
+                  const next = data?.next_cursor
+                  if (next) setCursors((c) => [...c, next])
+                }}
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Next
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <CommandDialog open={cmdOpen} onClose={() => setCmdOpen(false)} items={commandItems} />
+    </div>
   )
 }

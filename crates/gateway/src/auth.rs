@@ -1,6 +1,8 @@
 //! Authentication middleware: Bearer Token (Dashboard/WS/MCP) + optional
 //! `OAuth2` JWT validation & RFC 9728 metadata for `/mcp`.
 
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use axum::Json;
@@ -34,6 +36,18 @@ impl BearerToken {
     }
 }
 
+/// Generates a 128-bit cryptographically random token (32 lowercase hex chars) from `/dev/urandom`.
+pub fn generate_random_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 /// Extracts `Authorization: Bearer <token>`.
 pub fn bearer_from_header(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
@@ -61,10 +75,13 @@ pub fn ws_token_from_headers(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub async fn require_bearer(
-    State(token): State<BearerToken>,
+    State(token): State<Option<BearerToken>>,
     req: Request,
     next: Next,
 ) -> Response {
+    let Some(token) = token else {
+        return next.run(req).await;
+    };
     let ok = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -84,10 +101,13 @@ pub async fn require_bearer(
 }
 
 pub async fn require_ws_bearer(
-    State(token): State<BearerToken>,
+    State(token): State<Option<BearerToken>>,
     req: Request,
     next: Next,
 ) -> Response {
+    let Some(token) = token else {
+        return next.run(req).await;
+    };
     let ok = ws_token_from_headers(req.headers()).is_some_and(|t| token.verify(t));
     if ok {
         next.run(req).await
@@ -181,6 +201,7 @@ pub struct ProtectedResourceMetadata {
 /// Auth policy for `/mcp`.
 #[derive(Debug, Clone)]
 pub enum McpAuth {
+    None,
     Bearer(BearerToken),
     OAuth2(Arc<OAuth2Validator>),
 }
@@ -188,6 +209,7 @@ pub enum McpAuth {
 impl McpAuth {
     pub fn verify(&self, token: &str) -> bool {
         match self {
+            Self::None => true,
             Self::Bearer(b) => b.verify(token),
             Self::OAuth2(v) => v.verify_jwt(token),
         }
@@ -195,7 +217,7 @@ impl McpAuth {
 
     pub fn oauth2_metadata(&self) -> Option<ProtectedResourceMetadata> {
         match self {
-            Self::Bearer(_) => None,
+            Self::None | Self::Bearer(_) => None,
             Self::OAuth2(v) => Some(v.metadata()),
         }
     }
@@ -209,6 +231,9 @@ pub async fn oauth_protected_resource(State(auth): State<McpAuth>) -> Response {
 }
 
 pub async fn require_mcp_auth(State(auth): State<McpAuth>, req: Request, next: Next) -> Response {
+    if matches!(auth, McpAuth::None) {
+        return next.run(req).await;
+    }
     let ok = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -219,7 +244,7 @@ pub async fn require_mcp_auth(State(auth): State<McpAuth>, req: Request, next: N
         next.run(req).await
     } else {
         let challenge = match &auth {
-            McpAuth::Bearer(_) => "Bearer".to_owned(),
+            McpAuth::None | McpAuth::Bearer(_) => "Bearer".to_owned(),
             McpAuth::OAuth2(v) => format!(
                 "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
                 v.config.resource_url.trim_end_matches('/')
@@ -258,5 +283,17 @@ mod tests {
             "zelcage.v1, bearer.my-token-123".parse().unwrap(),
         );
         assert_eq!(ws_token_from_headers(&h), Some("my-token-123"));
+    }
+
+    #[test]
+    fn random_token_is_32_lowercase_hex_and_unique() {
+        let a = generate_random_token().unwrap();
+        let b = generate_random_token().unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+        assert_ne!(a, b);
     }
 }

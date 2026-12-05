@@ -1,7 +1,8 @@
 //! Pure construction of the `systemd-run … bwrap … zelcage-sandbox-init` argv.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use protocol::{SandboxPolicy, SessionId};
 
@@ -56,15 +57,111 @@ pub fn unit_name(id: &SessionId) -> String {
     format!("zelcage-{id}.scope")
 }
 
-/// Canonicalizes and validates a workspace path (async: touches the filesystem).
+/// Resolves, creates if missing, canonicalizes, and validates a workspace path.
+///
+/// Relative paths (e.g. `"my-app"` or `"team/demo"`) are resolved relative to
+/// `cfg.workspace_root` (default `~/.zelcage`) and auto-created if absent.
+/// Absolute paths and `~/...` paths are also accepted when permitted by policy.
 pub async fn resolve_workspace(cfg: &RunnerConfig, raw: &str) -> Result<PathBuf> {
-    let p = Path::new(raw);
-    if !p.is_absolute() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(SandboxError::InvalidWorkspace(
-            "must be an absolute path".into(),
+            "must not be empty or contain NUL".into(),
         ));
     }
-    let canon = tokio::fs::canonicalize(p)
+
+    let path = expand_tilde(trimmed)?;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(SandboxError::InvalidWorkspace(
+            "path must not contain '..'".into(),
+        ));
+    }
+
+    if path.is_absolute() {
+        resolve_absolute_workspace(cfg, &path).await
+    } else {
+        resolve_relative_workspace(cfg, &path).await
+    }
+}
+
+fn expand_tilde(trimmed: &str) -> Result<PathBuf> {
+    if trimmed == "~" {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| SandboxError::InvalidWorkspace("HOME is not set".into()))?;
+        return Ok(PathBuf::from(home));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| SandboxError::InvalidWorkspace("HOME is not set".into()))?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+async fn resolve_relative_workspace(cfg: &RunnerConfig, rel: &Path) -> Result<PathBuf> {
+    let mut segments: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => segments.push(s),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SandboxError::InvalidWorkspace(
+                    "invalid relative workspace path".into(),
+                ));
+            }
+        }
+    }
+
+    tokio::fs::create_dir_all(&cfg.workspace_root)
+        .await
+        .map_err(|e| SandboxError::InvalidWorkspace(format!("create workspace root: {e}")))?;
+    let root_canon = tokio::fs::canonicalize(&cfg.workspace_root)
+        .await
+        .map_err(|e| SandboxError::InvalidWorkspace(format!("cannot resolve root: {e}")))?;
+
+    let mut cur = root_canon.clone();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        match tokio::fs::symlink_metadata(&cur).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = tokio::fs::canonicalize(&cur).await.map_err(|e| {
+                        SandboxError::InvalidWorkspace(format!("cannot resolve symlink: {e}"))
+                    })?;
+                    if !target.starts_with(&root_canon) {
+                        return Err(SandboxError::InvalidWorkspace(
+                            "workspace symlink escapes workspace root".into(),
+                        ));
+                    }
+                    let t_meta = tokio::fs::metadata(&target)
+                        .await
+                        .map_err(|e| SandboxError::InvalidWorkspace(e.to_string()))?;
+                    if !t_meta.is_dir() {
+                        return Err(SandboxError::InvalidWorkspace("not a directory".into()));
+                    }
+                    cur = target;
+                } else if !meta.is_dir() {
+                    return Err(SandboxError::InvalidWorkspace("not a directory".into()));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                for rem in &segments[idx + 1..] {
+                    cur.push(rem);
+                }
+                tokio::fs::create_dir_all(&cur).await.map_err(|err| {
+                    SandboxError::InvalidWorkspace(format!("cannot create workspace: {err}"))
+                })?;
+                break;
+            }
+            Err(e) => {
+                return Err(SandboxError::InvalidWorkspace(format!(
+                    "cannot inspect: {e}"
+                )));
+            }
+        }
+    }
+
+    let canon = tokio::fs::canonicalize(&cur)
         .await
         .map_err(|e| SandboxError::InvalidWorkspace(format!("cannot resolve: {e}")))?;
     let meta = tokio::fs::metadata(&canon)
@@ -73,25 +170,94 @@ pub async fn resolve_workspace(cfg: &RunnerConfig, raw: &str) -> Result<PathBuf>
     if !meta.is_dir() {
         return Err(SandboxError::InvalidWorkspace("not a directory".into()));
     }
-    check_workspace_policy(cfg, &canon)?;
+    if !canon.starts_with(&root_canon) {
+        return Err(SandboxError::InvalidWorkspace(
+            "escapes workspace root".into(),
+        ));
+    }
+    check_workspace_policy_with_root(cfg, &canon, Some(&root_canon))?;
     Ok(canon)
+}
+
+async fn resolve_absolute_workspace(cfg: &RunnerConfig, path: &Path) -> Result<PathBuf> {
+    let root_canon = tokio::fs::canonicalize(&cfg.workspace_root).await.ok();
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => {
+            let canon = tokio::fs::canonicalize(path)
+                .await
+                .map_err(|e| SandboxError::InvalidWorkspace(format!("cannot resolve: {e}")))?;
+            let meta = tokio::fs::metadata(&canon)
+                .await
+                .map_err(|e| SandboxError::InvalidWorkspace(e.to_string()))?;
+            if !meta.is_dir() {
+                return Err(SandboxError::InvalidWorkspace("not a directory".into()));
+            }
+            check_workspace_policy_with_root(cfg, &canon, root_canon.as_deref())?;
+            Ok(canon)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut ancestor = path;
+            let mut tail: Vec<&OsStr> = Vec::new();
+            loop {
+                if tokio::fs::symlink_metadata(ancestor).await.is_ok() {
+                    break;
+                }
+                let Some(name) = ancestor.file_name() else {
+                    return Err(SandboxError::InvalidWorkspace(
+                        "cannot locate existing ancestor".into(),
+                    ));
+                };
+                tail.push(name);
+                let Some(parent) = ancestor.parent() else {
+                    return Err(SandboxError::InvalidWorkspace(
+                        "cannot locate existing ancestor".into(),
+                    ));
+                };
+                ancestor = parent;
+            }
+            let base_canon = tokio::fs::canonicalize(ancestor)
+                .await
+                .map_err(|err| SandboxError::InvalidWorkspace(format!("cannot resolve: {err}")))?;
+            let mut planned = base_canon;
+            for seg in tail.iter().rev() {
+                planned.push(seg);
+            }
+            // Validate planned canonical path BEFORE creating any directory.
+            check_workspace_policy_with_root(cfg, &planned, root_canon.as_deref())?;
+            tokio::fs::create_dir_all(&planned).await.map_err(|err| {
+                SandboxError::InvalidWorkspace(format!("cannot create workspace: {err}"))
+            })?;
+            let canon = tokio::fs::canonicalize(&planned)
+                .await
+                .map_err(|err| SandboxError::InvalidWorkspace(format!("cannot resolve: {err}")))?;
+            let meta = tokio::fs::metadata(&canon)
+                .await
+                .map_err(|err| SandboxError::InvalidWorkspace(err.to_string()))?;
+            if !meta.is_dir() {
+                return Err(SandboxError::InvalidWorkspace("not a directory".into()));
+            }
+            check_workspace_policy_with_root(cfg, &canon, root_canon.as_deref())?;
+            Ok(canon)
+        }
+        Err(e) => Err(SandboxError::InvalidWorkspace(format!(
+            "cannot resolve: {e}"
+        ))),
+    }
 }
 
 /// Pure policy check on an already canonical path. O(|roots| + |denied|).
 pub fn check_workspace_policy(cfg: &RunnerConfig, canon: &Path) -> Result<()> {
-    if !cfg
-        .allowed_workspace_roots
-        .iter()
-        .any(|r| canon.starts_with(r))
-    {
+    check_workspace_policy_with_root(cfg, canon, None)
+}
+
+fn check_workspace_policy_with_root(
+    cfg: &RunnerConfig,
+    canon: &Path,
+    canonical_workspace_root: Option<&Path>,
+) -> Result<()> {
+    if canon == Path::new("/") {
         return Err(SandboxError::InvalidWorkspace(
-            "outside of allowed workspace roots".into(),
-        ));
-    }
-    // Reject the root itself (e.g. all of $HOME) and anything overlapping secrets.
-    if cfg.allowed_workspace_roots.iter().any(|r| canon == r) {
-        return Err(SandboxError::InvalidWorkspace(
-            "workspace must be a sub-directory of an allowed root".into(),
+            "refusing to mount filesystem root".into(),
         ));
     }
     if cfg
@@ -101,6 +267,22 @@ pub fn check_workspace_policy(cfg: &RunnerConfig, canon: &Path) -> Result<()> {
     {
         return Err(SandboxError::InvalidWorkspace(
             "overlaps a protected path".into(),
+        ));
+    }
+    let in_ws_root = canon.starts_with(&cfg.workspace_root)
+        || canonical_workspace_root.is_some_and(|r| canon.starts_with(r));
+    let in_extra_root = cfg
+        .allowed_workspace_roots
+        .iter()
+        .any(|r| canon.starts_with(r) && canon != r);
+    if !in_ws_root && !in_extra_root {
+        if cfg.allowed_workspace_roots.iter().any(|r| canon == r) {
+            return Err(SandboxError::InvalidWorkspace(
+                "workspace must be a sub-directory of an allowed root".into(),
+            ));
+        }
+        return Err(SandboxError::InvalidWorkspace(
+            "outside of allowed workspace roots".into(),
         ));
     }
     Ok(())
@@ -304,6 +486,7 @@ mod tests {
             plugin_wasm: "/x/p.wasm".into(),
             shell: "/bin/bash".into(),
             slice: "zelcage.slice".into(),
+            workspace_root: "/home/u/.zelcage".into(),
             allowed_workspace_roots: vec!["/home/u".into()],
             denied_paths: vec!["/home/u/.ssh".into()],
             systemd_run: "/usr/bin/systemd-run".into(),
@@ -376,8 +559,71 @@ mod tests {
     fn workspace_policy() {
         let c = cfg();
         assert!(check_workspace_policy(&c, Path::new("/home/u/proj")).is_ok());
+        assert!(check_workspace_policy(&c, Path::new("/home/u/.zelcage")).is_ok());
+        assert!(check_workspace_policy(&c, Path::new("/home/u/.zelcage/app")).is_ok());
         assert!(check_workspace_policy(&c, Path::new("/home/u")).is_err());
         assert!(check_workspace_policy(&c, Path::new("/etc")).is_err());
         assert!(check_workspace_policy(&c, Path::new("/home/u/.ssh/keys")).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_relative_and_auto_create_workspace() {
+        let base = std::env::temp_dir().join(format!("zc-spec-{}", uuid::Uuid::now_v7().simple()));
+        let ws_root = base.join("ws-root");
+        let extra = base.join("extra");
+        let denied = base.join("denied");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut c = cfg();
+        c.workspace_root = ws_root.clone();
+        c.allowed_workspace_roots = vec![ws_root.clone(), extra.clone()];
+        c.denied_paths = vec![denied.clone()];
+
+        // Relative path creates directory under workspace_root.
+        let rel = resolve_workspace(&c, "my-app").await.unwrap();
+        assert_eq!(rel, ws_root.canonicalize().unwrap().join("my-app"));
+        assert!(rel.is_dir());
+
+        // Nested relative path creates parent and leaf dirs.
+        let nested = resolve_workspace(&c, "team/api").await.unwrap();
+        assert!(nested.ends_with("team/api") && nested.is_dir());
+
+        // "." resolves to workspace_root itself.
+        let dot = resolve_workspace(&c, ".").await.unwrap();
+        assert_eq!(dot, ws_root.canonicalize().unwrap());
+
+        // Traversal via ".." is rejected.
+        assert!(resolve_workspace(&c, "../outside").await.is_err());
+
+        // Symlink inside workspace_root pointing outside is rejected.
+        std::os::unix::fs::symlink(&outside, ws_root.join("escape-link")).unwrap();
+        assert!(resolve_workspace(&c, "escape-link/sub").await.is_err());
+
+        // Absolute missing path inside extra allowed root is auto-created.
+        let abs_ok = resolve_workspace(&c, extra.join("proj").to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(abs_ok.is_dir());
+
+        // Disallowed absolute path fails BEFORE creating any directory.
+        let bad_missing = outside.join("should-not-exist");
+        assert!(
+            resolve_workspace(&c, bad_missing.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(!bad_missing.exists());
+
+        // Protected denied path is rejected.
+        assert!(
+            resolve_workspace(&c, denied.join("sub").to_str().unwrap())
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

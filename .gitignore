@@ -7,3 +7,4 @@ node_modules/
 .env
 /web/test-results
 /web/playwright-report
+*.tar.gz

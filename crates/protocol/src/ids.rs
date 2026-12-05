@@ -14,10 +14,9 @@ pub enum IdError {
     InvalidSessionId,
 }
 
-/// Session identifier: 32 lowercase hex characters (UUID simple form).
-///
-/// The restricted alphabet guarantees it is safe to use as a path component,
-/// a systemd unit name fragment and a Zellij session name without escaping.
+/// Target session ID (32-char lowercase hex). See the `zelcage-guide` prompt for full details.
+// The restricted alphabet guarantees it is safe to use as a path component,
+// a systemd unit name fragment and a Zellij session name without escaping.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
@@ -90,11 +89,11 @@ macro_rules! numeric_id {
 }
 
 numeric_id!(
-    /// Zellij tab identifier (stable tab id as reported by Zellij, not the position).
+    /// Stable numeric Zellij tab ID (see `zelcage-guide` prompt).
     TabId
 );
 numeric_id!(
-    /// Zellij terminal pane identifier (`terminal_<id>`).
+    /// Numeric Zellij terminal pane ID (see `zelcage-guide` prompt).
     PaneId
 );
 

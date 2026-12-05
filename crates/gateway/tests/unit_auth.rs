@@ -28,6 +28,7 @@ fn dummy_runner_cfg(dir: &std::path::Path) -> RunnerConfig {
         plugin_wasm: PathBuf::from("/dev/null"),
         shell: PathBuf::from("/bin/bash"),
         slice: "zelcage.slice".into(),
+        workspace_root: dir.to_path_buf(),
         allowed_workspace_roots: vec![dir.to_path_buf()],
         denied_paths: Vec::new(),
         systemd_run: PathBuf::from("/usr/bin/true"),
@@ -44,6 +45,35 @@ async fn spawn_test_server(
     mcp_auth: McpAuth,
     dir: &std::path::Path,
 ) -> (SocketAddr, CancellationToken) {
+    spawn_test_server_opts(
+        Some(BearerToken::new("top-secret-token")),
+        mcp_auth,
+        dir,
+        &[],
+    )
+    .await
+}
+
+async fn spawn_test_server_with_cors(
+    mcp_auth: McpAuth,
+    dir: &std::path::Path,
+    cors_origins: &[String],
+) -> (SocketAddr, CancellationToken) {
+    spawn_test_server_opts(
+        Some(BearerToken::new("top-secret-token")),
+        mcp_auth,
+        dir,
+        cors_origins,
+    )
+    .await
+}
+
+async fn spawn_test_server_opts(
+    token: Option<BearerToken>,
+    mcp_auth: McpAuth,
+    dir: &std::path::Path,
+    cors_origins: &[String],
+) -> (SocketAddr, CancellationToken) {
     let db = SessionDb::open(&dir.join("gw.db")).await.unwrap();
     let tracker = TaskTracker::new();
     let shutdown = CancellationToken::new();
@@ -55,12 +85,7 @@ async fn spawn_test_server(
         tracker,
         shutdown.clone(),
     ));
-    let app = router(
-        &sessions,
-        BearerToken::new("top-secret-token"),
-        mcp_auth,
-        None,
-    );
+    let app = router(&sessions, token, mcp_auth, None, cors_origins);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = shutdown.clone();
@@ -285,6 +310,203 @@ async fn oauth2_jwt_validation_and_metadata() {
         .await
         .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    shutdown.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cors_preflight_allows_configured_origin_and_mcp_headers() {
+    let dir = std::env::temp_dir().join(format!("zc-cors-{}", uuid::Uuid::now_v7().simple()));
+    let origin = "https://app.zhihou.site";
+    let (addr, shutdown) = spawn_test_server_with_cors(
+        McpAuth::Bearer(BearerToken::new("top-secret-token")),
+        &dir,
+        &[origin.to_owned()],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Browser preflight must succeed without Authorization and allow PNA + MCP headers.
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/mcp"))
+        .header("Origin", origin)
+        .header("Access-Control-Request-Method", "POST")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization,content-type,mcp-method,mcp-protocol-version",
+        )
+        .header("Access-Control-Request-Private-Network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(origin)
+    );
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-private-network")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let allow_headers = preflight
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for expected in [
+        "authorization",
+        "content-type",
+        "mcp-method",
+        "mcp-protocol-version",
+    ] {
+        assert!(
+            allow_headers.contains(expected),
+            "missing `{expected}` in `{allow_headers}`"
+        );
+    }
+
+    // Disallowed origin gets no Access-Control-Allow-Origin header.
+    let other_preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/mcp"))
+        .header("Origin", "https://evil.example")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        other_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Authenticated cross-origin POST /mcp carries CORS allow + expose headers.
+    let post_resp = client
+        .post(format!("{base}/mcp"))
+        .header("Origin", origin)
+        .bearer_auth("top-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&mcp_init_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    assert_eq!(
+        post_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(origin)
+    );
+
+    shutdown.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cors_wildcard_and_none_behavior() {
+    let dir1 = std::env::temp_dir().join(format!("zc-cors-any-{}", uuid::Uuid::now_v7().simple()));
+    let (addr1, stop1) = spawn_test_server_with_cors(
+        McpAuth::Bearer(BearerToken::new("top-secret-token")),
+        &dir1,
+        &["*".to_owned()],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let any_preflight = client
+        .request(reqwest::Method::OPTIONS, format!("http://{addr1}/mcp"))
+        .header("Origin", "https://any.example.test")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Private-Network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(any_preflight.status(), StatusCode::OK);
+    assert_eq!(
+        any_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        any_preflight
+            .headers()
+            .get("access-control-allow-private-network")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    stop1.cancel();
+    let _ = std::fs::remove_dir_all(dir1);
+
+    let dir2 = std::env::temp_dir().join(format!("zc-cors-none-{}", uuid::Uuid::now_v7().simple()));
+    let (addr2, stop2) = spawn_test_server_with_cors(
+        McpAuth::Bearer(BearerToken::new("top-secret-token")),
+        &dir2,
+        &["none".to_owned()],
+    )
+    .await;
+    let none_preflight = client
+        .request(reqwest::Method::OPTIONS, format!("http://{addr2}/mcp"))
+        .header("Origin", "https://any.example.test")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(none_preflight.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        none_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    stop2.cancel();
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[tokio::test]
+async fn no_token_mode_allows_unauthenticated_api_ws_and_mcp() {
+    let dir = std::env::temp_dir().join(format!("zc-notok-{}", uuid::Uuid::now_v7().simple()));
+    let (addr, shutdown) =
+        spawn_test_server_opts(None, McpAuth::None, &dir, &["*".to_owned()]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let info: serde_json::Value = client
+        .get(format!("{base}/api/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["auth_required"], serde_json::json!(false));
+
+    let sessions_resp = client
+        .get(format!("{base}/api/sessions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), StatusCode::OK);
+
+    let mcp_resp = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&mcp_init_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
 
     shutdown.cancel();
     let _ = std::fs::remove_dir_all(dir);

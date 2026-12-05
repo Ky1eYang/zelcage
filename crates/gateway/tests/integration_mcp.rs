@@ -77,7 +77,7 @@ impl TestGateway {
         let token = "integration-bearer-secret".to_owned();
         let bearer = BearerToken::new(token.clone());
         let mcp_auth = mcp_auth_override.unwrap_or_else(|| McpAuth::Bearer(bearer.clone()));
-        let app = router(&sessions, bearer, mcp_auth, None);
+        let app = router(&sessions, Some(bearer), mcp_auth, None, &[]);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

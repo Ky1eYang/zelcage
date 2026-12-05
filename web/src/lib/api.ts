@@ -55,9 +55,20 @@ export interface SessionPage {
   next_cursor: string | null
 }
 
+export interface GatewayInfo {
+  version: string
+  auth_required: boolean
+}
+
+export async function getGatewayInfo(signal?: AbortSignal): Promise<GatewayInfo> {
+  const res = await fetch('/api/info', signal ? { signal } : {})
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return (await res.json()) as GatewayInfo
+}
+
 export interface CreateSessionInput {
   name?: string
-  workspace: string
+  workspace?: string
   initial_cols?: number
   initial_rows?: number
   sandbox_policy?: {
@@ -72,6 +83,7 @@ export interface CreateSessionResponse {
   session_id: string
   tab_id: number
   pane_id: number
+  workspace: string
 }
 
 export function listSessions(after: string | null, signal?: AbortSignal): Promise<SessionPage> {

@@ -106,6 +106,7 @@ pub struct CreateSessionResult {
     pub session_id: SessionId,
     pub tab_id: TabId,
     pub pane_id: PaneId,
+    pub workspace: String,
     pub topology: Topology,
 }
 
@@ -208,10 +209,10 @@ impl SessionManager {
         input: CreateSessionInput,
     ) -> Result<CreateSessionResult, GatewayError> {
         input.validate()?;
-        let workspace_path = resolve_workspace(self.runner.config(), &input.workspace).await?;
-        let workspace_str = workspace_path.to_string_lossy().into_owned();
         let session_id = SessionId::parse(&uuid::Uuid::now_v7().simple().to_string())
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
+        let workspace_path = self.resolve_create_workspace(&input, &session_id).await?;
+        let workspace_str = workspace_path.to_string_lossy().into_owned();
         let created_ms = unix_ms();
 
         self.db
@@ -264,7 +265,7 @@ impl SessionManager {
         let entry = SessionEntry {
             session_id: session_id.clone(),
             name: input.name,
-            workspace: workspace_str,
+            workspace: workspace_str.clone(),
             initial_cols: input.initial_cols,
             initial_rows: input.initial_rows,
             created_at_ms: u64::try_from(created_ms).unwrap_or(0),
@@ -303,13 +304,31 @@ impl SessionManager {
                 GatewayError::Internal("session started with no terminal pane".into())
             })?;
 
-        info!(%session_id, %tab_id, %pane_id, "session created");
+        info!(%session_id, %tab_id, %pane_id, workspace = %workspace_str, "session created");
         Ok(CreateSessionResult {
             session_id,
             tab_id,
             pane_id,
+            workspace: workspace_str,
             topology,
         })
+    }
+
+    async fn resolve_create_workspace(
+        &self,
+        input: &CreateSessionInput,
+        session_id: &SessionId,
+    ) -> Result<std::path::PathBuf, GatewayError> {
+        let raw_workspace = input
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || default_session_workspace_rel(input.name.as_deref(), session_id),
+                str::to_owned,
+            );
+        Ok(resolve_workspace(self.runner.config(), &raw_workspace).await?)
     }
 
     #[tracing::instrument(skip_all, fields(session_id = %id))]
@@ -552,82 +571,28 @@ impl SessionManager {
     pub async fn action(&self, input: ActionInput) -> Result<ActionResult, GatewayError> {
         input.validate()?;
         let rt = self.require_running(&input.session_id)?;
-
-        let mut args: Vec<String> = Vec::new();
-        match input.op {
-            ActionOp::NewPane => {
-                args.push("new-pane".into());
-                args.push("--no-focus".into());
-                if let Some(tab) = input.tab_id {
-                    args.push("--tab-id".into());
-                    args.push(tab.0.to_string());
-                }
-                if let Some(dir) = input.direction {
-                    args.push("--direction".into());
-                    args.push(match dir {
-                        Direction::Right => "right".into(),
-                        Direction::Down => "down".into(),
-                    });
-                }
-                if let Some(name) = input.name {
-                    args.push("--name".into());
-                    args.push(name);
-                }
-            }
-            ActionOp::ClosePane => {
-                let pane = input
-                    .pane_id
-                    .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
-                args.extend([
-                    "close-pane".into(),
-                    "--pane-id".into(),
-                    format!("terminal_{}", pane.0),
-                ]);
-            }
-            ActionOp::NewTab => {
-                args.push("new-tab".into());
-                if let Some(name) = input.name {
-                    args.push("--name".into());
-                    args.push(name);
-                }
-            }
-            ActionOp::CloseTab => {
-                let tab = input
-                    .tab_id
-                    .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
-                args.extend(["close-tab-by-id".into(), tab.0.to_string()]);
-            }
-            ActionOp::RenamePane => {
-                let pane = input
-                    .pane_id
-                    .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
-                let name = input
-                    .name
-                    .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
-                args.extend([
-                    "rename-pane".into(),
-                    "--pane-id".into(),
-                    format!("terminal_{}", pane.0),
-                    name,
-                ]);
-            }
-            ActionOp::RenameTab => {
-                let tab = input
-                    .tab_id
-                    .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
-                let name = input
-                    .name
-                    .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
-                args.extend(["rename-tab-by-id".into(), tab.0.to_string(), name]);
-            }
-        }
-
+        let sticky_new_pane_name = if matches!(input.op, ActionOp::NewPane) {
+            input.name.clone()
+        } else {
+            None
+        };
+        let args = build_action_args(&input)?;
         let out = rt.ctl.action(&args).await?;
         let trimmed = out.trim();
         let pane_id = match input.op {
             ActionOp::NewPane => parse_terminal_pane_id(trimmed),
             _ => input.pane_id,
         };
+        // Lock the title via `rename-pane` so shell OSC title updates do not clobber it.
+        if let (Some(pid), Some(label)) = (pane_id, sticky_new_pane_name) {
+            let rename_args = vec![
+                "rename-pane".to_owned(),
+                "--pane-id".to_owned(),
+                format!("terminal_{}", pid.0),
+                label,
+            ];
+            let _ = rt.ctl.action(&rename_args).await;
+        }
         let tab_id = match input.op {
             ActionOp::NewTab => trimmed.parse::<u32>().ok().map(TabId),
             _ => input.tab_id,
@@ -886,6 +851,137 @@ fn extract_exit_code(text: &str, nonce: &str) -> (String, Option<i32>) {
     (cleaned, code)
 }
 
+fn build_action_args(input: &ActionInput) -> Result<Vec<String>, GatewayError> {
+    let mut args: Vec<String> = Vec::new();
+    match input.op {
+        ActionOp::NewPane => {
+            args.push("new-pane".into());
+            args.push("--no-focus".into());
+            if let Some(tab) = input.tab_id {
+                args.push("--tab-id".into());
+                args.push(tab.0.to_string());
+            }
+            if let Some(dir) = input.direction {
+                args.push("--direction".into());
+                args.push(match dir {
+                    Direction::Right => "right".into(),
+                    Direction::Down => "down".into(),
+                });
+            }
+            if let Some(name) = &input.name {
+                args.push("--name".into());
+                args.push(name.clone());
+            }
+        }
+        ActionOp::ClosePane => {
+            let pane = input
+                .pane_id
+                .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
+            args.extend([
+                "close-pane".into(),
+                "--pane-id".into(),
+                format!("terminal_{}", pane.0),
+            ]);
+        }
+        ActionOp::NewTab => {
+            args.push("new-tab".into());
+            if let Some(name) = &input.name {
+                args.push("--name".into());
+                args.push(name.clone());
+            }
+            if let Some(raw_layout) = input.layout.as_deref() {
+                let kdl = expand_tab_layout(raw_layout)?;
+                args.push("--layout-string".into());
+                args.push(kdl);
+            }
+        }
+        ActionOp::CloseTab => {
+            let tab = input
+                .tab_id
+                .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
+            args.extend(["close-tab-by-id".into(), tab.0.to_string()]);
+        }
+        ActionOp::RenamePane => {
+            let pane = input
+                .pane_id
+                .ok_or_else(|| GatewayError::BadRequest("pane_id required".into()))?;
+            let name = input
+                .name
+                .as_ref()
+                .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
+            args.extend([
+                "rename-pane".into(),
+                "--pane-id".into(),
+                format!("terminal_{}", pane.0),
+                name.clone(),
+            ]);
+        }
+        ActionOp::RenameTab => {
+            let tab = input
+                .tab_id
+                .ok_or_else(|| GatewayError::BadRequest("tab_id required".into()))?;
+            let name = input
+                .name
+                .as_ref()
+                .ok_or_else(|| GatewayError::BadRequest("name required".into()))?;
+            args.extend(["rename-tab-by-id".into(), tab.0.to_string(), name.clone()]);
+        }
+    }
+    Ok(args)
+}
+
+fn expand_tab_layout(raw: &str) -> Result<String, GatewayError> {
+    let trimmed = raw.trim();
+    let body = match trimmed {
+        "single" => "pane",
+        "two_col" => {
+            "pane split_direction=\"vertical\" {\n            pane\n            pane\n        }"
+        }
+        "left_right_stack" => {
+            "pane split_direction=\"vertical\" {\n            pane\n            pane split_direction=\"horizontal\" {\n                pane\n                pane\n            }\n        }"
+        }
+        "grid_2x2" => {
+            "pane split_direction=\"vertical\" {\n            pane split_direction=\"horizontal\" {\n                pane\n                pane\n            }\n            pane split_direction=\"horizontal\" {\n                pane\n                pane\n            }\n        }"
+        }
+        other if other.starts_with("layout") => return Ok(other.to_owned()),
+        other => {
+            return Err(GatewayError::BadRequest(format!(
+                "unknown layout preset `{other}`; expected one of: single, two_col, left_right_stack, grid_2x2, or a KDL `layout {{ ... }}` string"
+            )));
+        }
+    };
+    Ok(format!(
+        "layout {{\n    pane size=1 borderless=true {{\n        plugin location=\"zellij:tab-bar\"\n    }}\n    {body}\n    pane size=1 borderless=true {{\n        plugin location=\"zellij:status-bar\"\n    }}\n}}\n"
+    ))
+}
+
+fn default_session_workspace_rel(name: Option<&str>, session_id: &SessionId) -> String {
+    let short_id = &session_id.as_str()[..8];
+    let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return session_id.as_str().to_owned();
+    };
+    let mut slug = String::with_capacity(32);
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if slug.len() >= 32 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !prev_dash {
+            slug.push(if ch == '_' { '_' } else { '-' });
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches(['-', '_']);
+    if slug.is_empty() {
+        session_id.as_str().to_owned()
+    } else {
+        format!("{slug}-{short_id}")
+    }
+}
+
 fn unix_ms() -> i64 {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -897,6 +993,19 @@ fn unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_tab_layout_presets_and_raw_kdl() {
+        let kdl = expand_tab_layout("left_right_stack").unwrap();
+        assert!(kdl.contains("zellij:tab-bar"));
+        assert!(kdl.contains("zellij:status-bar"));
+        assert!(kdl.contains("split_direction=\"vertical\""));
+        assert!(kdl.contains("split_direction=\"horizontal\""));
+
+        let raw = "layout { pane }";
+        assert_eq!(expand_tab_layout(raw).unwrap(), raw);
+        assert!(expand_tab_layout("unknown_preset").is_err());
+    }
 
     #[test]
     fn parses_pane_id_and_exit_code() {
