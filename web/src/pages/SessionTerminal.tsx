@@ -2,7 +2,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal } from '@xterm/xterm'
 import type { FormEvent } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { ThemeToggle } from '../components/BlueprintPrimitives.tsx'
 import { wsProtocols } from '../lib/api.ts'
@@ -17,8 +17,6 @@ const MIN_COLS = 40
 const MAX_COLS = 300
 const MIN_ROWS = 12
 const MAX_ROWS = 120
-// Outer terminal frame padding + border allowance when computing auto-fit grid size.
-const FRAME_INSET_PX = 24
 
 const PRESETS: readonly { label: string; cols: number; rows: number }[] = [
   { label: '120×40', cols: 120, rows: 40 },
@@ -28,6 +26,79 @@ const PRESETS: readonly { label: string; cols: number; rows: number }[] = [
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v))
+}
+
+interface CellSize {
+  width: number
+  height: number
+}
+
+/** xterm's font-metric cell, independent of the current grid's rounded pixel size. */
+function readCellSize(term: Terminal): CellSize | null {
+  const core = (
+    term as Terminal & {
+      _core?: {
+        _renderService?: {
+          dimensions?: { css?: { cell?: { width: number; height: number } } }
+        }
+      }
+    }
+  )._core
+  const cell = core?._renderService?.dimensions?.css?.cell
+  if (!cell || cell.width <= 0 || cell.height <= 0) return null
+  return { width: cell.width, height: cell.height }
+}
+
+function contentBox(el: HTMLElement): { width: number; height: number } {
+  const style = getComputedStyle(el)
+  const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+  const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+  return {
+    width: Math.max(0, el.clientWidth - padX),
+    height: Math.max(0, el.clientHeight - padY),
+  }
+}
+
+function chrome(el: HTMLElement): { x: number; y: number } {
+  const style = getComputedStyle(el)
+  return {
+    x:
+      parseFloat(style.paddingLeft) +
+      parseFloat(style.paddingRight) +
+      parseFloat(style.borderLeftWidth) +
+      parseFloat(style.borderRightWidth),
+    y:
+      parseFloat(style.paddingTop) +
+      parseFloat(style.paddingBottom) +
+      parseFloat(style.borderTopWidth) +
+      parseFloat(style.borderBottomWidth),
+  }
+}
+
+interface FitSample {
+  cols: number
+  rows: number
+  boxW: number
+  boxH: number
+  cellW: number
+  cellH: number
+}
+
+/**
+ * Keep the previous grid when the container only moved by a fraction of a cell
+ * and the proposal flipped by a single row or column. That boundary is what
+ * makes fit bounce (for example 234×55 ↔ 234×54) and shake the page.
+ */
+function isBoundaryFlicker(prev: FitSample, next: FitSample): boolean {
+  if (prev.cellW !== next.cellW || prev.cellH !== next.cellH) return false
+  const boxNoise =
+    Math.abs(next.boxW - prev.boxW) < next.cellW * 0.5 &&
+    Math.abs(next.boxH - prev.boxH) < next.cellH * 0.5
+  const oneCell =
+    Math.abs(next.cols - prev.cols) <= 1 &&
+    Math.abs(next.rows - prev.rows) <= 1 &&
+    (next.cols !== prev.cols || next.rows !== prev.rows)
+  return boxNoise && oneCell
 }
 
 interface TermControl {
@@ -51,17 +122,16 @@ export function SessionTerminal() {
   const ctlRef = useRef<TermControl | null>(null)
   const modeRef = useRef<SizeMode>('fit')
 
+  const sizeTitleId = useId()
+  const sizeDialogRef = useRef<HTMLDialogElement>(null)
+  const colsFieldRef = useRef<HTMLInputElement>(null)
+
   const [status, setStatus] = useState<Status>('connecting')
   const [dims, setDims] = useState({ cols: 120, rows: 40 })
   const [sizeMode, setSizeMode] = useState<SizeMode>('fit')
-  const [colsInput, setColsInput] = useState('120')
-  const [rowsInput, setRowsInput] = useState('40')
-
-  const syncDims = useCallback((cols: number, rows: number) => {
-    setDims({ cols, rows })
-    setColsInput(String(cols))
-    setRowsInput(String(rows))
-  }, [])
+  const [sizeOpen, setSizeOpen] = useState(false)
+  const [draftCols, setDraftCols] = useState('120')
+  const [draftRows, setDraftRows] = useState('40')
 
   useEffect(() => {
     resolvedThemeRef.current = resolved
@@ -69,6 +139,37 @@ export function SessionTerminal() {
       termRef.current.options.theme = XTERM_THEMES[resolved]
     }
   }, [resolved])
+
+  useEffect(() => {
+    const dialog = sizeDialogRef.current
+    if (!dialog) return
+    dialog.setAttribute('closedby', 'any')
+    if ('closedBy' in HTMLDialogElement.prototype) return
+
+    const outside = (event: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect()
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      )
+    }
+    let pressedOutside = false
+    const onPointerDown = (event: PointerEvent) => {
+      pressedOutside = outside(event)
+    }
+    const onPointerUp = (event: PointerEvent) => {
+      if (pressedOutside && outside(event)) dialog.close()
+      pressedOutside = false
+    }
+    dialog.addEventListener('pointerdown', onPointerDown)
+    dialog.addEventListener('pointerup', onPointerUp)
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown)
+      dialog.removeEventListener('pointerup', onPointerUp)
+    }
+  }, [])
 
   useEffect(() => {
     const viewport = viewportRef.current
@@ -109,17 +210,29 @@ export function SessionTerminal() {
     let lastRows = term.rows
     const encoder = new TextEncoder()
 
-    const measureFitDims = (): { cols: number; rows: number } | null => {
-      const screen = host.querySelector<HTMLElement>('.xterm-screen')
-      if (!screen || screen.offsetWidth <= 0 || screen.offsetHeight <= 0) return null
-      const cellW = screen.offsetWidth / term.cols
-      const cellH = screen.offsetHeight / term.rows
-      if (cellW <= 0 || cellH <= 0) return null
-      const availW = Math.max(0, viewport.clientWidth - FRAME_INSET_PX)
-      const availH = Math.max(0, viewport.clientHeight - FRAME_INSET_PX)
+    // Last accepted fit. Compared so a 1px layout nudge cannot flip a single row.
+    let fitted: FitSample | null = null
+
+    const measureFitDims = (): FitSample | null => {
+      const cell = readCellSize(term)
+      const frame = host.parentElement
+      if (!cell || !frame) return null
+      const box = contentBox(viewport)
+      const frameChrome = chrome(frame)
+      const termChrome = term.element ? chrome(term.element) : { x: 0, y: 0 }
+      // xterm reserves a vertical scrollbar inside the widget when scrollback > 0.
+      // Leave that width out so the frame cannot grow a page scrollbar and lose a row.
+      const scrollW = term.options.scrollback === 0 ? 0 : (term.options.overviewRuler?.width ?? 14)
+      const availW = box.width - frameChrome.x - termChrome.x - scrollW
+      const availH = box.height - frameChrome.y - termChrome.y
+      if (availW <= 0 || availH <= 0) return null
       return {
-        cols: clamp(Math.floor(availW / cellW), MIN_COLS, MAX_COLS),
-        rows: clamp(Math.floor(availH / cellH), MIN_ROWS, MAX_ROWS),
+        cols: clamp(Math.floor(availW / cell.width), MIN_COLS, MAX_COLS),
+        rows: clamp(Math.floor(availH / cell.height), MIN_ROWS, MAX_ROWS),
+        boxW: box.width,
+        boxH: box.height,
+        cellW: cell.width,
+        cellH: cell.height,
       }
     }
 
@@ -130,7 +243,7 @@ export function SessionTerminal() {
       if (term.cols !== cols || term.rows !== rows) {
         term.resize(cols, rows)
       }
-      syncDims(cols, rows)
+      setDims((prev) => (prev.cols === cols && prev.rows === rows ? prev : { cols, rows }))
       if (ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resize', cols, rows }))
       }
@@ -149,6 +262,8 @@ export function SessionTerminal() {
     const fitToViewport = (force = false) => {
       const proposed = measureFitDims()
       if (!proposed) return
+      if (!force && fitted && isBoundaryFlicker(fitted, proposed)) return
+      fitted = proposed
       sendResize(proposed.cols, proposed.rows, force)
     }
 
@@ -169,6 +284,10 @@ export function SessionTerminal() {
     }
 
     fitToViewport(true)
+    // Web fonts can change the cell metric after the first fit. Refit once they settle.
+    void document.fonts.ready.then(() => {
+      if (!disposed && modeRef.current === 'fit') fitToViewport(false)
+    })
 
     const connect = () => {
       setStatus('connecting')
@@ -231,7 +350,7 @@ export function SessionTerminal() {
       ws?.close()
       term.dispose() // disposes all loaded addons
     }
-  }, [sessionId, syncDims])
+  }, [sessionId])
 
   const handleFitClick = () => {
     modeRef.current = 'fit'
@@ -245,14 +364,31 @@ export function SessionTerminal() {
     ctlRef.current?.applySize(cols, rows, true)
   }
 
-  const handleApplyDims = (e: FormEvent) => {
+  const openSizeDialog = () => {
+    setDraftCols(String(dims.cols))
+    setDraftRows(String(dims.rows))
+    const dialog = sizeDialogRef.current
+    if (dialog && !dialog.open) dialog.showModal()
+    setSizeOpen(true)
+    requestAnimationFrame(() => colsFieldRef.current?.focus())
+  }
+
+  const closeSizeDialog = () => {
+    const dialog = sizeDialogRef.current
+    if (dialog?.open) dialog.close()
+    setSizeOpen(false)
+  }
+
+  const handleApplyDims = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
-    const c = Number(colsInput)
-    const r = Number(rowsInput)
+    if (!e.currentTarget.reportValidity()) return
+    const c = Number(draftCols)
+    const r = Number(draftRows)
     if (!Number.isFinite(c) || !Number.isFinite(r)) return
     modeRef.current = 'fixed'
     setSizeMode('fixed')
     ctlRef.current?.applySize(c, r, true)
+    closeSizeDialog()
   }
 
   const statusColor =
@@ -330,43 +466,17 @@ export function SessionTerminal() {
               })}
             </div>
 
-            <form onSubmit={handleApplyDims} className="inline-flex items-center gap-1">
-              <span className="mc-field" data-error="Enter a column count from 40 to 300.">
-                <input
-                  type="number"
-                  min={MIN_COLS}
-                  max={MAX_COLS}
-                  value={colsInput}
-                  onChange={(e) => setColsInput(e.target.value)}
-                  aria-label="Terminal columns"
-                  data-testid="input-cols"
-                  className="mc-input mc-mono mc-tabular min-h-7 w-14 px-1.5 py-0.5 text-center text-xs"
-                />
-              </span>
-              <span className="text-[var(--text-3)]" aria-hidden="true">
-                ×
-              </span>
-              <span className="mc-field" data-error="Enter a row count from 12 to 120.">
-                <input
-                  type="number"
-                  min={MIN_ROWS}
-                  max={MAX_ROWS}
-                  value={rowsInput}
-                  onChange={(e) => setRowsInput(e.target.value)}
-                  aria-label="Terminal rows"
-                  data-testid="input-rows"
-                  className="mc-input mc-mono mc-tabular min-h-7 w-12 px-1.5 py-0.5 text-center text-xs"
-                />
-              </span>
-              <button
-                type="submit"
-                data-testid="apply-dims"
-                className="mc-btn mc-btn-compact"
-                title="Apply cols × rows and redraw Zellij"
-              >
-                Apply
-              </button>
-            </form>
+            <button
+              type="button"
+              onClick={openSizeDialog}
+              data-testid="term-dims"
+              className="mc-btn mc-btn-compact mc-mono mc-tabular min-w-[14ch] justify-center whitespace-nowrap"
+              aria-haspopup="dialog"
+              aria-expanded={sizeOpen}
+              title="Current terminal size. Click to set columns and rows."
+            >
+              {dims.cols} × {dims.rows}
+            </button>
 
             <button
               type="button"
@@ -379,13 +489,6 @@ export function SessionTerminal() {
               ↻
             </button>
 
-            <span
-              className="mc-mono mc-tabular min-w-[7ch] text-right text-[var(--text-3)]"
-              data-testid="term-dims"
-            >
-              {dims.cols}×{dims.rows}
-            </span>
-
             <ThemeToggle compact />
           </div>
         </div>
@@ -393,7 +496,9 @@ export function SessionTerminal() {
 
       <div
         ref={viewportRef}
-        className="mc-scroll-pane flex min-h-0 flex-1 items-center justify-center overflow-auto p-3"
+        className={`mc-scroll-pane flex min-h-0 flex-1 items-center justify-center p-3 ${
+          sizeMode === 'fit' ? 'overflow-hidden' : 'overflow-auto'
+        }`}
       >
         <div
           className="mc-frame mc-frame-static inline-flex h-fit w-fit p-2"
@@ -407,6 +512,79 @@ export function SessionTerminal() {
           <div ref={hostRef} className="inline-block" />
         </div>
       </div>
+
+      <dialog
+        ref={sizeDialogRef}
+        className="mc-dialog mc-dialog-compact"
+        aria-labelledby={sizeTitleId}
+        onClose={() => setSizeOpen(false)}
+      >
+        <form onSubmit={handleApplyDims} className="flex flex-col gap-4 p-5">
+          <div>
+            <h1
+              id={sizeTitleId}
+              className="mc-mono m-0 text-xs font-medium tracking-wider text-[var(--text-2)] uppercase"
+            >
+              Terminal size
+            </h1>
+            <p className="mt-2 text-sm text-[var(--text-2)]">
+              Current grid{' '}
+              <span className="mc-mono mc-tabular text-[var(--text)]">
+                {dims.cols} × {dims.rows}
+              </span>
+            </p>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label
+              className="flex flex-col gap-1.5 text-xs text-[var(--text-2)]"
+              data-error={`Enter a column count from ${MIN_COLS} to ${MAX_COLS}.`}
+            >
+              <span className="mc-mono tracking-wider uppercase">Columns</span>
+              <input
+                ref={colsFieldRef}
+                type="number"
+                required
+                min={MIN_COLS}
+                max={MAX_COLS}
+                inputMode="numeric"
+                value={draftCols}
+                onChange={(e) => setDraftCols(e.target.value)}
+                aria-label="Terminal columns"
+                data-testid="input-cols"
+                className="mc-input mc-mono mc-tabular w-full text-base"
+              />
+            </label>
+            <label
+              className="flex flex-col gap-1.5 text-xs text-[var(--text-2)]"
+              data-error={`Enter a row count from ${MIN_ROWS} to ${MAX_ROWS}.`}
+            >
+              <span className="mc-mono tracking-wider uppercase">Rows</span>
+              <input
+                type="number"
+                required
+                min={MIN_ROWS}
+                max={MAX_ROWS}
+                inputMode="numeric"
+                value={draftRows}
+                onChange={(e) => setDraftRows(e.target.value)}
+                aria-label="Terminal rows"
+                data-testid="input-rows"
+                className="mc-input mc-mono mc-tabular w-full text-base"
+              />
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button type="button" className="mc-btn" onClick={closeSizeDialog}>
+              Cancel
+            </button>
+            <button type="submit" className="mc-btn mc-btn-primary" data-testid="apply-dims">
+              Apply
+            </button>
+          </div>
+        </form>
+      </dialog>
     </div>
   )
 }

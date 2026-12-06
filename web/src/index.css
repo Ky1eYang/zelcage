@@ -641,6 +641,10 @@ dialog.mc-dialog {
   overflow: hidden;
 }
 
+dialog.mc-dialog.mc-dialog-compact {
+  width: min(24rem, calc(100vw - 2rem));
+}
+
 dialog.mc-dialog:modal,
 dialog.mc-dialog::backdrop {
   overscroll-behavior: contain;
