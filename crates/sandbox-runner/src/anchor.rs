@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::paths::SessionPaths;
+use crate::recorder::CastRecorder;
 use crate::{Result, SandboxError};
 
 /// Output ring capacity (chunks). Slow subscribers observe `Lagged` and must
@@ -47,6 +48,7 @@ pub struct AnchorClient {
     input: mpsc::Sender<Chunk>,
     output: broadcast::Sender<Chunk>,
     exited: watch::Receiver<bool>,
+    recorder: Option<Arc<CastRecorder>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -71,6 +73,7 @@ impl AnchorClient {
         paths: &SessionPaths,
         session_id: &SessionId,
         size: TermSize,
+        recorder: Option<Arc<CastRecorder>>,
     ) -> Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -109,6 +112,7 @@ impl AnchorClient {
 
         let id = session_id.clone();
         let out = out_tx.clone();
+        let rec_for_reader = recorder.clone();
         let reader_thread = std::thread::Builder::new()
             .name(format!("anchor-r-{}", &id.as_str()[..8]))
             .spawn(move || {
@@ -118,12 +122,19 @@ impl AnchorClient {
                         Ok(0) | Err(_) => break,
                         // O(chunk) copy; no receivers → value dropped immediately.
                         Ok(n) => {
-                            let _ = out.send(Arc::from(&buf[..n]));
+                            let chunk: Chunk = Arc::from(&buf[..n]);
+                            if let Some(rec) = &rec_for_reader {
+                                rec.record_output(Arc::clone(&chunk));
+                            }
+                            let _ = out.send(chunk);
                         }
                     }
                 }
                 let status = child.wait();
                 debug!(session_id = %id, ?status, "anchor client exited");
+                if let Some(rec) = &rec_for_reader {
+                    rec.finish();
+                }
                 let _ = exit_tx.send(true);
             })
             .map_err(pty_err)?;
@@ -149,6 +160,7 @@ impl AnchorClient {
             input: in_tx,
             output: out_tx,
             exited: exit_rx,
+            recorder,
             threads: vec![reader_thread, writer_thread],
         })
     }
@@ -175,8 +187,19 @@ impl AnchorClient {
         self.input.try_send(Arc::from(data)).is_ok()
     }
 
-    /// Resizes the PTY (and thus the session viewport). O(1) ioctl.
+    /// Resizes the PTY (and thus the session viewport) and records an asciicast
+    /// `"r"` event when dimensions actually change. O(1) ioctl.
     pub fn resize(&self, size: TermSize) -> Result<()> {
+        self.resize_inner(size, true)
+    }
+
+    /// Resizes the PTY without emitting a recording `"r"` event (used for
+    /// ephemeral 1-col repaint nudges so `.cast` stays jitter-free). O(1) ioctl.
+    pub fn resize_ephemeral(&self, size: TermSize) -> Result<()> {
+        self.resize_inner(size, false)
+    }
+
+    fn resize_inner(&self, size: TermSize, record: bool) -> Result<()> {
         let master = self
             .master
             .lock()
@@ -190,10 +213,30 @@ impl AnchorClient {
             })
             .map_err(pty_err)?;
         drop(master);
-        if let Ok(mut guard) = self.size.lock() {
+        let changed = self.size.lock().is_ok_and(|mut guard| {
+            let diff = *guard != size;
             *guard = size;
+            diff
+        });
+        if record
+            && changed
+            && let Some(rec) = &self.recorder
+        {
+            rec.record_resize(size.cols, size.rows);
         }
         Ok(())
+    }
+
+    /// Returns the attached asciicast v2 recorder, if recording is enabled.
+    pub fn recorder(&self) -> Option<&Arc<CastRecorder>> {
+        self.recorder.as_ref()
+    }
+
+    /// Appends a sanitized chapter marker (`"m"`) to the recording, if active.
+    pub fn record_marker(&self, label: &str) {
+        if let Some(rec) = &self.recorder {
+            rec.record_marker(label);
+        }
     }
 
     pub fn exited(&self) -> watch::Receiver<bool> {

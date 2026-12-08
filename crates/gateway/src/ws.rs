@@ -71,7 +71,7 @@ fn schedule_force_repaint(
         },
         rows: target.rows,
     };
-    let _ = anchor.resize(nudged);
+    let _ = anchor.resize_ephemeral(nudged);
     (Box::pin(tokio::time::sleep(REPAINT_NUDGE_DELAY)), target)
 }
 
@@ -113,7 +113,7 @@ async fn serve_socket(
                 }
             }, if pending_restore.is_some() => {
                 if let Some((_, target)) = pending_restore.take() {
-                    let _ = anchor.resize(target);
+                    let _ = anchor.resize_ephemeral(target);
                 }
             }
             chunk = pty_rx.recv() => {

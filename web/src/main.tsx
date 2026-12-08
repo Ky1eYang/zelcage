@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { createBrowserRouter, RouterProvider } from 'react-router'
 import './index.css'
 import { Dashboard } from './pages/Dashboard.tsx'
+import { LazySessionReplay } from './pages/LazySessionReplay.tsx'
 import { LazySessionTerminal } from './pages/LazySessionTerminal.tsx'
 
 const queryClient = new QueryClient({
@@ -13,6 +14,7 @@ const queryClient = new QueryClient({
 const router = createBrowserRouter([
   { path: '/', element: <Dashboard /> },
   { path: '/session/:sessionId', element: <LazySessionTerminal /> },
+  { path: '/replay/:sessionId', element: <LazySessionReplay /> },
 ])
 
 const root = document.getElementById('root')

@@ -29,6 +29,9 @@ pub struct CreateSessionInput {
     /// Per-session cgroup v2 resource limits and network isolation settings.
     #[serde(default)]
     pub sandbox_policy: SandboxPolicy,
+    /// Enable outer-PTY asciicast v2 recording for replay and GIF export (default `true`).
+    #[serde(default = "d_true")]
+    pub record: bool,
 }
 
 const fn d_cols() -> u16 {

@@ -58,3 +58,17 @@ fi
 [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]] \
   || fail "XDG_RUNTIME_DIR must be set to a writable directory"
 ok "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+
+# Optional: agg (for GIF export from .cast recordings) & Nerd Font
+if command -v agg >/dev/null 2>&1; then
+  ok "$(agg --version 2>&1 | head -n1)"
+else
+  echo "WARN: agg not found in PATH (optional; Web .cast replay still works, install agg to enable GIF export)"
+fi
+if command -v fc-list >/dev/null 2>&1; then
+  if fc-list : family 2>/dev/null | grep -qiE "nerd font|nf"; then
+    ok "Nerd Font detected (Zellij status-bar glyphs preserved in agg GIFs)"
+  else
+    echo "WARN: no Nerd Font detected by fc-list (optional; install JetBrainsMono/FiraCode Nerd Font for crisp Zellij icons in GIFs)"
+  fi
+fi

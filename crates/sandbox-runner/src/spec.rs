@@ -496,6 +496,11 @@ mod tests {
             ctl_timeout: Duration::from_secs(1),
             ctl_concurrency: 4,
             die_with_parent: true,
+            recordings_dir: "/home/u/.zelcage/recordings".into(),
+            max_recording_bytes: crate::DEFAULT_MAX_RECORDING_BYTES,
+            agg_bin: None,
+            agg_font_family: None,
+            agg_font_dir: None,
         }
     }
 

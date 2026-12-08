@@ -58,6 +58,7 @@ export interface SessionPage {
 export interface GatewayInfo {
   version: string
   auth_required: boolean
+  gif_export_available?: boolean
 }
 
 export async function getGatewayInfo(signal?: AbortSignal): Promise<GatewayInfo> {
@@ -77,6 +78,7 @@ export interface CreateSessionInput {
     tasks_max?: number
     network_enabled?: boolean
   }
+  record?: boolean
 }
 
 export interface CreateSessionResponse {
@@ -103,6 +105,100 @@ export function deleteSession(sessionId: string): Promise<{ session_id: string; 
   return apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
     method: 'DELETE',
   })
+}
+
+export type RecordingStatus = 'recording' | 'completed' | 'truncated' | 'failed'
+
+export interface RecordingSummary {
+  session_id: string
+  name: string | null
+  workspace: string
+  status: RecordingStatus
+  initial_cols: number
+  initial_rows: number
+  max_cols: number
+  max_rows: number
+  size_bytes: number
+  duration_ms: number
+  created_at_ms: number
+  ended_at_ms: number | null
+  truncated: boolean
+}
+
+export interface RecordingPage {
+  items: RecordingSummary[]
+  next_cursor: string | null
+}
+
+export interface GifExportRequest {
+  clear_on_shrink?: boolean
+  idle_time_limit?: number
+  font_family?: string
+  font_size?: number
+  speed?: number
+}
+
+export function listRecordings(
+  before: string | null,
+  signal?: AbortSignal,
+): Promise<RecordingPage> {
+  const q = new URLSearchParams({ limit: '50' })
+  if (before) q.set('before', before)
+  return apiFetch<RecordingPage>(`/api/recordings?${q.toString()}`, signal ? { signal } : {})
+}
+
+export function getRecording(sessionId: string, signal?: AbortSignal): Promise<RecordingSummary> {
+  return apiFetch<RecordingSummary>(
+    `/api/recordings/${encodeURIComponent(sessionId)}`,
+    signal ? { signal } : {},
+  )
+}
+
+export async function fetchRecordingCast(sessionId: string, signal?: AbortSignal): Promise<string> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(`/api/recordings/${encodeURIComponent(sessionId)}/cast`, {
+    headers,
+    ...(signal ? { signal } : {}),
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return await res.text()
+}
+
+export async function exportRecordingGif(
+  sessionId: string,
+  req: GifExportRequest,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; maxCols: number | null; maxRows: number | null }> {
+  const headers = new Headers({ 'Content-Type': 'application/json' })
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(`/api/recordings/${encodeURIComponent(sessionId)}/gif`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(req),
+    ...(signal ? { signal } : {}),
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  const colsRaw = res.headers.get('x-cast-max-cols')
+  const rowsRaw = res.headers.get('x-cast-max-rows')
+  return {
+    blob: await res.blob(),
+    maxCols: colsRaw ? Number(colsRaw) : null,
+    maxRows: rowsRaw ? Number(rowsRaw) : null,
+  }
+}
+
+export async function deleteRecording(sessionId: string): Promise<void> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(`/api/recordings/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    headers,
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
 }
 
 /**

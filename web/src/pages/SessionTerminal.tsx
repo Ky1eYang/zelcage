@@ -478,6 +478,20 @@ export function SessionTerminal() {
               {dims.cols} × {dims.rows}
             </button>
 
+            <Link
+              to={`/replay/${sessionId}`}
+              className="mc-btn mc-btn-compact"
+              title="Open asciinema replay and GIF export"
+            >
+              <span className="mc-bracket-glyph" aria-hidden="true">
+                [
+              </span>
+              Replay
+              <span className="mc-bracket-glyph" aria-hidden="true">
+                ]
+              </span>
+            </Link>
+
             <button
               type="button"
               onClick={() => ctlRef.current?.redraw()}

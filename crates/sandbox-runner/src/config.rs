@@ -4,7 +4,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::recorder::DEFAULT_MAX_RECORDING_BYTES;
 use crate::{Result, SandboxError};
+
+/// Default Nerd Font / monospace fallback chain for `agg --font-family`.
+pub const DEFAULT_AGG_FONT_FAMILY: &str =
+    "JetBrainsMono Nerd Font,FiraCode Nerd Font,MesloLGS NF,JetBrains Mono,DejaVu Sans Mono";
 
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -37,6 +42,16 @@ pub struct RunnerConfig {
     pub ctl_concurrency: usize,
     /// Tie sandbox lifetime to the gateway process (`bwrap --die-with-parent`).
     pub die_with_parent: bool,
+    /// Persistent directory for asciicast v2 `.cast` recordings (default `<workspace_root>/recordings`).
+    pub recordings_dir: PathBuf,
+    /// Hard per-recording byte limit (default 100 MiB).
+    pub max_recording_bytes: u64,
+    /// Optional host `agg` binary for GIF export (auto-detected via `PATH`).
+    pub agg_bin: Option<PathBuf>,
+    /// Optional font family list passed to `agg --font-family`.
+    pub agg_font_family: Option<String>,
+    /// Optional custom font directory passed to `agg --font-dir`.
+    pub agg_font_dir: Option<PathBuf>,
 }
 
 impl RunnerConfig {
@@ -69,6 +84,7 @@ impl RunnerConfig {
         let workspace_root = home
             .as_ref()
             .map_or_else(|| PathBuf::from("/tmp/zelcage"), |h| h.join(".zelcage"));
+        let recordings_dir = workspace_root.join("recordings");
         Ok(Self {
             state_root: runtime.join("zellij-gw"),
             zellij_bin: find("zellij")?,
@@ -86,6 +102,11 @@ impl RunnerConfig {
             ctl_timeout: Duration::from_secs(10),
             ctl_concurrency: 32,
             die_with_parent: true,
+            recordings_dir,
+            max_recording_bytes: DEFAULT_MAX_RECORDING_BYTES,
+            agg_bin: which("agg"),
+            agg_font_family: Some(DEFAULT_AGG_FONT_FAMILY.into()),
+            agg_font_dir: None,
         })
     }
 }

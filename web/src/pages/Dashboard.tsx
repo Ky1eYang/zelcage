@@ -12,12 +12,15 @@ import {
 import {
   clearToken,
   createSession,
+  deleteRecording,
   deleteSession,
   getGatewayInfo,
   getToken,
+  listRecordings,
   listSessions,
   setToken,
   type CgroupStats,
+  type RecordingStatus,
   type SessionSummary,
 } from '../lib/api.ts'
 import { useTheme } from '../lib/theme.ts'
@@ -26,6 +29,7 @@ const RULER_SECTIONS = [
   { id: 'overview', index: '00', title: 'Overview' },
   { id: 'create-session', index: '01', title: 'Create Session' },
   { id: 'active-sessions', index: '02', title: 'Sessions' },
+  { id: 'recordings', index: '03', title: 'Recordings' },
 ] as const
 
 const CREATE_LABELS = ['Create', 'Creating…'] as const
@@ -41,6 +45,32 @@ function formatMem(stats: CgroupStats | null): string {
 function formatCpu(stats: CgroupStats | null): string {
   if (!stats) return '—'
   return `${(stats.cpu_usage_usec / 1_000_000).toFixed(2)} s`
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.floor(ms / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+}
+
+function recordingVisual(status: RecordingStatus): { color: string; symbol: string } {
+  switch (status) {
+    case 'recording':
+      return { color: 'var(--warn)', symbol: '●' }
+    case 'completed':
+      return { color: 'var(--allow)', symbol: '✓' }
+    case 'truncated':
+      return { color: 'var(--warn)', symbol: '▲' }
+    case 'failed':
+      return { color: 'var(--deny)', symbol: '×' }
+  }
 }
 
 function stateVisual(state: SessionSummary['state']): { color: string; symbol: string } {
@@ -61,6 +91,8 @@ export function Dashboard() {
   const { setPreference } = useTheme()
   const [cursors, setCursors] = useState<(string | null)[]>([null])
   const after = cursors[cursors.length - 1] ?? null
+  const [recCursors, setRecCursors] = useState<(string | null)[]>([null])
+  const recBefore = recCursors[recCursors.length - 1] ?? null
   const [hasToken, setHasToken] = useState(() => getToken() !== null)
   const [cmdOpen, setCmdOpen] = useState(false)
 
@@ -81,10 +113,19 @@ export function Dashboard() {
     enabled: canAccess,
   })
 
+  const { data: recData, error: recError } = useQuery({
+    queryKey: ['recordings', recBefore],
+    queryFn: ({ signal }) => listRecordings(recBefore, signal),
+    refetchInterval: 4000,
+    placeholderData: keepPreviousData,
+    enabled: canAccess,
+  })
+
   const createMut = useMutation({
     mutationFn: createSession,
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      await queryClient.invalidateQueries({ queryKey: ['recordings'] })
     },
   })
 
@@ -92,6 +133,14 @@ export function Dashboard() {
     mutationFn: deleteSession,
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      await queryClient.invalidateQueries({ queryKey: ['recordings'] })
+    },
+  })
+
+  const deleteRecMut = useMutation({
+    mutationFn: deleteRecording,
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['recordings'] })
     },
   })
 
@@ -186,6 +235,7 @@ export function Dashboard() {
   }
 
   const sessions = data?.items ?? []
+  const recordings = recData?.items ?? []
   const runningCount = sessions.filter((s) => s.state === 'running').length
   const totalMemMiB = sessions.reduce(
     (sum, s) => sum + (s.stats ? s.stats.memory_current / (1024 * 1024) : 0),
@@ -386,11 +436,13 @@ export function Dashboard() {
               const cpu = Number(form.get('cpu_quota_percent') ?? 200)
               const tasks = Number(form.get('tasks_max') ?? 256)
               const networkEnabled = form.get('network_enabled') === 'on'
+              const record = form.get('record') === 'on'
               createMut.mutate({
                 ...(workspace ? { workspace } : {}),
                 ...(name ? { name } : {}),
                 initial_cols: Number.isFinite(cols) ? cols : 120,
                 initial_rows: Number.isFinite(rows) ? rows : 40,
+                record,
                 sandbox_policy: {
                   memory_max_mb: Number.isFinite(memory) ? memory : 2048,
                   cpu_quota_percent: Number.isFinite(cpu) ? cpu : 200,
@@ -527,6 +579,15 @@ export function Dashboard() {
                     className="h-4 w-4 accent-[var(--accent)]"
                   />
                   <span className="mc-mono">Enable network</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    name="record"
+                    type="checkbox"
+                    defaultChecked
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                  <span className="mc-mono">Record session (.cast)</span>
                 </label>
               </div>
             </details>
@@ -683,6 +744,165 @@ export function Dashboard() {
                 onClick={() => {
                   const next = data?.next_cursor
                   if (next) setCursors((c) => [...c, next])
+                }}
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Next
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <HatchDivider />
+
+        <div className="space-y-3">
+          {recError ? (
+            <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {recError.message}
+            </p>
+          ) : null}
+          {deleteRecMut.error ? (
+            <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {deleteRecMut.error.message}
+            </p>
+          ) : null}
+
+          <FrameReveal id="recordings" label="FRAME 03 · RECORDINGS & REPLAY" delayMs={320}>
+            <div
+              className="mc-scroll-pane overflow-x-auto"
+              tabIndex={0}
+              role="region"
+              aria-label="Session recordings"
+            >
+              <table className="mc-table">
+                <thead>
+                  <tr>
+                    <th>Session</th>
+                    <th>Name</th>
+                    <th>Status</th>
+                    <th>Peak Canvas</th>
+                    <th>Duration</th>
+                    <th>Size</th>
+                    <th className="text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recordings.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        className="mc-mono px-4 py-10 text-center text-xs text-[var(--text-3)]"
+                      >
+                        No recordings yet
+                      </td>
+                    </tr>
+                  ) : null}
+                  {recordings.map((r) => {
+                    const rv = recordingVisual(r.status)
+                    return (
+                      <tr key={r.session_id} data-recording-id={r.session_id}>
+                        <td className="mc-mono text-xs">
+                          <Link
+                            className="font-medium underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:decoration-[var(--accent)]"
+                            style={{ color: 'var(--accent)' }}
+                            to={`/replay/${r.session_id}`}
+                          >
+                            {r.session_id.slice(0, 12)}
+                          </Link>
+                        </td>
+                        <td className="max-w-[14rem] truncate text-[var(--text)]">
+                          {r.name ?? <span className="text-[var(--text-3)]">—</span>}
+                        </td>
+                        <td>
+                          <span
+                            className="mc-mono inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs"
+                            style={{ color: rv.color }}
+                          >
+                            <span aria-hidden="true">{rv.symbol}</span>
+                            {r.status}
+                          </span>
+                        </td>
+                        <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                          {r.max_cols}×{r.max_rows}
+                        </td>
+                        <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                          {formatDuration(r.duration_ms)}
+                        </td>
+                        <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                          {formatBytes(r.size_bytes)}
+                        </td>
+                        <td className="space-x-2 text-right whitespace-nowrap">
+                          <Link
+                            to={`/replay/${r.session_id}`}
+                            className="mc-btn mc-btn-compact inline-flex"
+                          >
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              [
+                            </span>
+                            Replay
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              ]
+                            </span>
+                          </Link>
+                          <button
+                            type="button"
+                            disabled={r.status === 'recording' || deleteRecMut.isPending}
+                            className="mc-btn mc-btn-danger mc-btn-compact"
+                            onClick={() => deleteRecMut.mutate(r.session_id)}
+                            title={
+                              r.status === 'recording'
+                                ? 'Close session before deleting recording'
+                                : 'Delete .cast recording'
+                            }
+                          >
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              [
+                            </span>
+                            Delete
+                            <span className="mc-bracket-glyph" aria-hidden="true">
+                              ]
+                            </span>
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </FrameReveal>
+
+          <div className="flex items-center justify-between pt-1">
+            <span className="mc-mono mc-tabular text-xs text-[var(--text-3)]">
+              PAGE {String(recCursors.length).padStart(2, '0')}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="mc-btn mc-btn-compact"
+                disabled={recCursors.length <= 1}
+                onClick={() => setRecCursors((c) => c.slice(0, -1))}
+              >
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  [
+                </span>
+                Prev
+                <span className="mc-bracket-glyph" aria-hidden="true">
+                  ]
+                </span>
+              </button>
+              <button
+                type="button"
+                className="mc-btn mc-btn-compact"
+                disabled={!recData?.next_cursor}
+                onClick={() => {
+                  const next = recData?.next_cursor
+                  if (next) setRecCursors((c) => [...c, next])
                 }}
               >
                 <span className="mc-bracket-glyph" aria-hidden="true">

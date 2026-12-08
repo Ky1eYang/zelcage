@@ -1,6 +1,6 @@
 # zelcage
 
-面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.3）。
+面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.4）。
 
 ---
 
@@ -12,6 +12,7 @@
 
 * **多层 Linux 沙盒隔离**：每个会话由 `systemd-run --user --scope`（Cgroup v2 限制内存 / CPU / 进程数，并配置 `OOMPolicy=continue`）、`bubblewrap`（Mount / PID / IPC / UTS / Cgroup Namespace，默认 `--unshare-net` 断网，屏蔽 `~/.ssh`、`~/.aws` 等宿主敏感目录）及不可逆的 **Landlock LSM** 规则共同隔离。
 * **无焦点干扰的后台 WASM 插件**：随会话配置自动加载 `zellij-bridge-plugin`（`wasm32-wasip1`），不占用可见分屏；Gateway 通过 `AnchorClient`（每会话唯一常驻 PTY `zellij attach`）保活插件、固定视口尺寸，并经 `zellij pipe` 完成拓扑查询、无焦点定向写入与只读回滚读取。
+* **外层 PTY 原生录制与自适应画布回放**：`AnchorClient` 原生将完整多 Pane/Tab/状态栏输出流与真实视口缩放记录为标准 **asciicast v2（`.cast`）**（自动过滤重绘抖动、支持脱敏 MCP 章节标记与单文件字节上限），Web 端内置 `asciinema-player` v3 固定最大画布回放，并支持通过 `agg` 流式预处理（最大画布 + 可选“先大后小”残影清屏 + Nerd Font 配置）导出高质量 GIF。
 * **无浏览器轻量终端渲染**：`term-render` 基于 `vt100` + `cosmic-text` + `tiny-skia` + `image-webp` 直接将 ANSI 屏幕状态渲染为 PNG / WebP（Base64）与纯文本预览，严禁改变人类视口尺寸。
 * **统一 Wait 引擎**：为 `send_input`、`run_command` 和 `wait_for` 提供 `none`、`fixed_ms`、`idle`（O(1) 代数+时间戳静默检测）、`regex`（增量匹配视口变化行）四种等待策略，全部受 `timeout_ms`（≤ 120,000ms）硬上限保护，并采用先订阅后写入避免输出竞态。
 * **Web + MCP 双入口与鉴权**：在同一 `axum` 端口提供 React 19 + `@xterm/xterm` Dashboard/终端，以及 `rmcp` Streamable HTTP MCP 服务端（`/mcp`）；支持 Bearer Token 与可选的 OAuth2 JWT 校验（含 RFC 9728 `/.well-known/oauth-protected-resource`）。
@@ -129,6 +130,11 @@ cd web && pnpm lint && pnpm typecheck && pnpm test:e2e
 | `--workspace-root` | `ZELCAGE_WORKSPACE_ROOT` | `$HOME/.zelcage` | 相对/自动生成 `workspace` 的默认根目录（可自动创建，便于追溯） |
 | `--allowed-root` | — | 仅包含 `workspace-root` | 追加允许挂载为 `workspace` 的根目录（可多次指定） |
 | `--cors-origin` | `ZELCAGE_CORS_ORIGIN` | `*` | 允许跨域访问的浏览器 Origin（可逗号分隔或多次指定；传 `none` 禁用；支持 Private Network Access） |
+| `--recordings-dir` | `ZELCAGE_RECORDINGS_DIR` | `<workspace-root>/recordings` | 持久化 `.cast` 录制文件目录（会话销毁后仍可回放） |
+| `--max-recording-bytes` | `ZELCAGE_MAX_RECORDING_BYTES` | `104857600` (100 MiB) | 单会话 `.cast` 体积硬上限（超限自动截断不影响会话） |
+| `--agg-bin` | `ZELCAGE_AGG_BIN` | 自动探测 `PATH` 中的 `agg` | 可选 `agg` 路径；未安装时 `.cast` 录制与 Web 回放仍正常可用 |
+| `--agg-font-family` | `ZELCAGE_AGG_FONT_FAMILY` | Nerd Font 优先回退链 | 传给 `agg --font-family` 的字体族，保障 Zellij 状态栏图标保真 |
+| `--agg-font-dir` | `ZELCAGE_AGG_FONT_DIR` | 无 | 可选自定义字体目录（`agg --font-dir`） |
 | `--oauth2-issuer` | `ZELCAGE_OAUTH2_ISSUER` | 关闭 | 启用 `/mcp` 的 OAuth2 JWT 校验并暴露元数据端点 |
 | `--oauth2-audience` | `ZELCAGE_OAUTH2_AUDIENCE` | — | 启用 OAuth2 时必填，校验 JWT `aud` |
 | `--oauth2-resource-url` | `ZELCAGE_OAUTH2_RESOURCE_URL` | `http://<listen>/mcp` | 写入 RFC 9728 元数据的 `resource` 字段 |
@@ -155,7 +161,7 @@ cd web && pnpm dev
 
 ### 使用 MCP Server（`/mcp`）
 
-`/mcp` 端点实现 **MCP Streamable HTTP**（v0.1.3），支持 **Skills over MCP（SEP-2640，`io.modelcontextprotocol/skills`）**、**MCP Resources** 与 **MCP Prompts**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
+`/mcp` 端点实现 **MCP Streamable HTTP**（v0.1.4），支持 **Skills over MCP（SEP-2640，`io.modelcontextprotocol/skills`）**、**MCP Resources** 与 **MCP Prompts**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
 
 #### 暴露的 9 个工具
 
@@ -200,8 +206,9 @@ curl -sS http://127.0.0.1:7681/mcp \
 ### HTTP / WebSocket 端点一览
 
 * `GET /healthz`：健康检查（无需鉴权，返回 `ok`）。
-* `GET /api/info`：网关版本与鉴权模式元数据（无需鉴权，返回 `{ "version", "auth_required" }`）。
+* `GET /api/info`：网关版本、鉴权模式与 GIF 导出可用性元数据（无需鉴权，返回 `{ "version", "auth_required", "gif_export_available" }`）。
 * `GET /.well-known/oauth-protected-resource`：启用 OAuth2 时返回 RFC 9728 保护资源元数据（未启用返回 `404`）。
-* `GET / POST /api/sessions`、`GET / DELETE /api/sessions/{id}`：会话分页列表、创建、查询与销毁（需 `Authorization: Bearer <token>`）。
+* `GET / POST /api/sessions`、`GET / DELETE /api/sessions/{id}`：会话分页列表、创建（默认 `record: true`）、查询与销毁（需 `Authorization: Bearer <token>`）。
+* `GET /api/recordings`、`GET / DELETE /api/recordings/{id}`、`GET /api/recordings/{id}/cast`、`POST /api/recordings/{id}/gif`：录制归档分页、元数据、原始 `.cast` 流式下载与基于 `agg` 的固定最大画布 GIF 导出（需 Bearer Token）。
 * `GET /ws/session/{id}`：终端 PTY WebSocket 桥接（通过 `Authorization: Bearer <token>` 或 `Sec-WebSocket-Protocol: zelcage.v1, bearer.<token>` 鉴权）。
 * `POST / GET /mcp`：MCP Streamable HTTP 端点。

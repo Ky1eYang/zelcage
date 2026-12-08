@@ -1,7 +1,7 @@
 ---
 name: zelcage-troubleshooting
 description: Diagnose and recover hung panes, wait timeouts, exited shells, cgroup OOM kills, and network-isolated sandbox failures in zelcage.
-version: "0.1.3"
+version: "0.1.4"
 allowed-tools:
   - get_topology
   - snapshot

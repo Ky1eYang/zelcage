@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod ids;
+pub mod recording;
 pub mod sandbox;
 pub mod snapshot;
 pub mod tools;
@@ -12,6 +13,7 @@ pub mod topology;
 pub mod wait;
 
 pub use ids::{IdError, PaneId, SessionId, TabId};
+pub use recording::{GifExportRequest, RecordingStatus, RecordingSummary};
 pub use sandbox::SandboxPolicy;
 pub use snapshot::{Cursor, SnapshotData};
 pub use topology::{Geometry, PaneInfo, TabInfo, Topology};

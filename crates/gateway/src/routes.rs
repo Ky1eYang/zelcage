@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any_service, get};
+use axum::routing::{any_service, get, post};
 use axum::{Json, Router, middleware};
-use protocol::SessionId;
 use protocol::tools::CreateSessionInput;
+use protocol::{GifExportRequest, RecordingSummary, SessionId};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
@@ -34,6 +35,7 @@ pub struct AppState {
 struct GatewayInfo {
     version: &'static str,
     auth_required: bool,
+    gif_export_available: bool,
 }
 
 pub fn router(
@@ -58,6 +60,13 @@ pub fn router(
             "/api/sessions/{id}",
             get(get_session).delete(delete_session),
         )
+        .route("/api/recordings", get(list_recordings))
+        .route(
+            "/api/recordings/{id}",
+            get(get_recording).delete(delete_recording),
+        )
+        .route("/api/recordings/{id}/cast", get(get_recording_cast))
+        .route("/api/recordings/{id}/gif", post(export_recording_gif))
         .layer(middleware::from_fn_with_state(
             token.clone(),
             require_bearer,
@@ -104,6 +113,7 @@ async fn gateway_info(State(s): State<AppState>) -> Json<GatewayInfo> {
     Json(GatewayInfo {
         version: env!("CARGO_PKG_VERSION"),
         auth_required: s.token.is_some(),
+        gif_export_available: s.sessions.gif_pool.is_available(),
     })
 }
 
@@ -130,6 +140,9 @@ fn build_cors_layer(cors_origins: &[String]) -> Option<CorsLayer> {
         .expose_headers([
             HeaderName::from_static("mcp-session-id"),
             HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("x-cast-max-cols"),
+            HeaderName::from_static("x-cast-max-rows"),
+            header::CONTENT_DISPOSITION,
             header::WWW_AUTHENTICATE,
         ])
         .allow_private_network(true)
@@ -207,6 +220,125 @@ async fn delete_session(State(s): State<AppState>, Path(raw_id): Path<String>) -
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RecordingPageQuery {
+    before: Option<SessionId>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordingPage {
+    items: Vec<RecordingSummary>,
+    next_cursor: Option<SessionId>,
+}
+
+async fn list_recordings(
+    State(s): State<AppState>,
+    Query(q): Query<RecordingPageQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, crate::registry::MAX_PAGE);
+    match s.sessions.list_recordings(q.before.as_ref(), limit).await {
+        Ok(items) => {
+            let next_cursor = (items.len() == limit)
+                .then(|| items.last().map(|e| e.session_id.clone()))
+                .flatten();
+            Json(RecordingPage { items, next_cursor }).into_response()
+        }
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn get_recording(State(s): State<AppState>, Path(raw_id): Path<String>) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    match s.sessions.get_recording(&id).await {
+        Ok((summary, _)) => Json(summary).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn get_recording_cast(State(s): State<AppState>, Path(raw_id): Path<String>) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    let (summary, path) = match s.sessions.get_recording(&id).await {
+        Ok(v) => v,
+        Err(e) => return map_http_err(&e),
+    };
+    s.sessions.flush_recording_if_active(&id).await;
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return map_http_err(&GatewayError::NotFound);
+        }
+        Err(e) => {
+            return map_http_err(&GatewayError::Internal(format!("open cast: {e}")));
+        }
+    };
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-asciicast; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-cast-max-cols", summary.max_cols.to_string())
+        .header("x-cast-max-rows", summary.max_rows.to_string());
+    if let Ok(disp) = HeaderValue::from_str(&format!(
+        "inline; filename=\"zelcage-{}.cast\"",
+        id.as_str()
+    )) {
+        builder = builder.header(header::CONTENT_DISPOSITION, disp);
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn export_recording_gif(
+    State(s): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Option<Json<GifExportRequest>>,
+) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    let req = body.map_or_else(GifExportRequest::default, |Json(r)| r);
+    match s.sessions.export_recording_gif(&id, req).await {
+        Ok(gif) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/gif")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-cast-max-cols", gif.max_cols.to_string())
+                .header("x-cast-max-rows", gif.max_rows.to_string());
+            if let Ok(disp) = HeaderValue::from_str(&format!(
+                "attachment; filename=\"zelcage-{}.gif\"",
+                id.as_str()
+            )) {
+                builder = builder.header(header::CONTENT_DISPOSITION, disp);
+            }
+            builder
+                .body(Body::from(gif.bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn delete_recording(State(s): State<AppState>, Path(raw_id): Path<String>) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    match s.sessions.delete_recording(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ErrBody {
     error: String,
@@ -216,7 +348,8 @@ fn map_http_err(e: &GatewayError) -> Response {
     let status = match e {
         GatewayError::BadRequest(_) => StatusCode::BAD_REQUEST,
         GatewayError::NotFound | GatewayError::PaneNotFound(_) => StatusCode::NOT_FOUND,
-        GatewayError::Closing => StatusCode::CONFLICT,
+        GatewayError::Closing | GatewayError::Conflict(_) => StatusCode::CONFLICT,
+        GatewayError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
         GatewayError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

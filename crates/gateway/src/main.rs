@@ -59,6 +59,21 @@ struct Cli {
         default_value = "*"
     )]
     cors_origins: Vec<String>,
+    /// Persistent directory for asciicast v2 `.cast` recordings (default `<workspace-root>/recordings`).
+    #[arg(long = "recordings-dir", env = "ZELCAGE_RECORDINGS_DIR")]
+    recordings_dir: Option<PathBuf>,
+    /// Hard per-recording byte limit (default 100 MiB).
+    #[arg(long = "max-recording-bytes", env = "ZELCAGE_MAX_RECORDING_BYTES")]
+    max_recording_bytes: Option<u64>,
+    /// Optional path to `agg` binary for GIF export (auto-detected via PATH if omitted).
+    #[arg(long = "agg-bin", env = "ZELCAGE_AGG_BIN")]
+    agg_bin: Option<PathBuf>,
+    /// Comma-separated Nerd Font / monospace font families passed to `agg --font-family`.
+    #[arg(long = "agg-font-family", env = "ZELCAGE_AGG_FONT_FAMILY")]
+    agg_font_family: Option<String>,
+    /// Optional custom font directory passed to `agg --font-dir`.
+    #[arg(long = "agg-font-dir", env = "ZELCAGE_AGG_FONT_DIR")]
+    agg_font_dir: Option<PathBuf>,
 
     // --- Optional OAuth2 for /mcp ---
     #[arg(long, env = "ZELCAGE_OAUTH2_ISSUER")]
@@ -125,6 +140,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let workspace_root_display = runner_cfg.workspace_root.clone();
+    apply_recording_cli_opts(&cli, &mut runner_cfg)?;
+    let recordings_dir_display = runner_cfg.recordings_dir.clone();
+    let agg_available = runner_cfg.agg_bin.is_some();
 
     let db_path = cli
         .db_path
@@ -153,6 +171,8 @@ async fn main() -> anyhow::Result<()> {
     print_startup_banner(
         local_addr,
         &workspace_root_display,
+        &recordings_dir_display,
+        agg_available,
         &cli.cors_origins,
         generated_token.as_deref(),
         cli.no_token,
@@ -172,6 +192,36 @@ async fn main() -> anyhow::Result<()> {
     shutdown.cancel();
     tracker.close();
     tracker.wait().await;
+    Ok(())
+}
+
+fn apply_recording_cli_opts(cli: &Cli, runner_cfg: &mut RunnerConfig) -> anyhow::Result<()> {
+    let recordings_dir = if let Some(dir) = &cli.recordings_dir {
+        expand_cli_tilde(dir.clone())?
+    } else {
+        runner_cfg.workspace_root.join("recordings")
+    };
+    std::fs::create_dir_all(&recordings_dir)
+        .with_context(|| format!("create recordings dir {}", recordings_dir.display()))?;
+    runner_cfg.recordings_dir = std::fs::canonicalize(&recordings_dir).unwrap_or(recordings_dir);
+    if let Some(cap) = cli.max_recording_bytes {
+        anyhow::ensure!(
+            cap >= 64 * 1024,
+            "ZELCAGE_MAX_RECORDING_BYTES / --max-recording-bytes must be at least 65536"
+        );
+        runner_cfg.max_recording_bytes = cap;
+    }
+    if let Some(agg) = &cli.agg_bin {
+        let expanded = expand_cli_tilde(agg.clone())?;
+        runner_cfg.agg_bin = Some(std::fs::canonicalize(&expanded).unwrap_or(expanded));
+    }
+    if let Some(ff) = &cli.agg_font_family {
+        runner_cfg.agg_font_family = (!ff.trim().is_empty()).then(|| ff.clone());
+    }
+    if let Some(fdir) = &cli.agg_font_dir {
+        let expanded = expand_cli_tilde(fdir.clone())?;
+        runner_cfg.agg_font_dir = Some(std::fs::canonicalize(&expanded).unwrap_or(expanded));
+    }
     Ok(())
 }
 
@@ -278,9 +328,12 @@ fn expand_cli_tilde(path: PathBuf) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_startup_banner(
     addr: SocketAddr,
     workspace_root: &std::path::Path,
+    recordings_dir: &std::path::Path,
+    agg_available: bool,
     cors_origins: &[String],
     generated_token: Option<&str>,
     no_token: bool,
@@ -308,6 +361,16 @@ fn print_startup_banner(
         "║  Workspace : {:<48}║",
         truncate_banner(workspace_root.to_string_lossy().as_ref(), 48)
     );
+    println!(
+        "║  Recordings: {:<48}║",
+        truncate_banner(recordings_dir.to_string_lossy().as_ref(), 48)
+    );
+    let gif_status = if agg_available {
+        "agg detected (enabled)"
+    } else {
+        "agg not found (Web .cast replay still active)"
+    };
+    println!("║  GIF Export: {gif_status:<48}║");
     println!("║  CORS      : {:<48}║", truncate_banner(&cors_display, 48));
     if let Some(tok) = generated_token {
         println!("║  Auth      : Random Bearer Token (auto-generated)            ║");

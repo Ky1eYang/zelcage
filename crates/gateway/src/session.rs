@@ -13,13 +13,15 @@ use protocol::tools::{
     RunCommandInput, ScreenshotInput, SendInputInput, SnapshotInput, Theme, WaitForInput,
 };
 use protocol::{
-    PaneId, SessionId, SnapshotData, TabId, Topology, ValidationError, WaitConfig, WaitMode,
+    GifExportRequest, PaneId, RecordingStatus, RecordingSummary, SessionId, SnapshotData, TabId,
+    Topology, ValidationError, WaitConfig, WaitMode,
 };
 use regex::Regex;
 use sandbox_runner::spec::resolve_workspace;
 use sandbox_runner::zellij_ctl::ZellijCtl;
 use sandbox_runner::{
-    CgroupStats, SandboxError, SandboxHandle, SandboxRunner, SandboxSpec, TermSize,
+    CastRecorder, CastRecorderConfig, CgroupStats, SandboxError, SandboxHandle, SandboxRunner,
+    SandboxSpec, TermSize,
 };
 use serde::Serialize;
 use term_render::ImageFormat as RenderImageFormat;
@@ -29,8 +31,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::db::{PersistedSession, SessionDb};
+use crate::db::{PersistedRecording, PersistedSession, SessionDb};
 use crate::keys;
+use crate::recording::{ExportError, ExportedGif, GifExportPool};
 use crate::registry::{Registry, SessionCmd, SessionEntry, SessionRuntime, SessionState};
 use crate::render_pool::{RenderPool, RenderPoolError};
 use crate::wait::{PaneFrame, PaneStream, WaitError, ZellijPaneStream, run_wait};
@@ -50,10 +53,27 @@ pub enum GatewayError {
     PaneNotFound(PaneId),
     #[error("session is closing")]
     Closing,
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    NotImplemented(String),
     #[error("timed out waiting for session operation")]
     Timeout,
     #[error("internal sandbox error: {0}")]
     Internal(String),
+}
+
+impl From<ExportError> for GatewayError {
+    fn from(e: ExportError) -> Self {
+        match e {
+            ExportError::Unavailable => Self::NotImplemented(e.to_string()),
+            ExportError::BadRequest(m) => Self::BadRequest(m),
+            ExportError::NotFound => Self::NotFound,
+            ExportError::Timeout => Self::Timeout,
+            ExportError::OutputTooLarge => Self::BadRequest(e.to_string()),
+            ExportError::Failed(m) => Self::Internal(m),
+        }
+    }
 }
 
 impl From<ValidationError> for GatewayError {
@@ -150,6 +170,7 @@ pub struct SessionManager {
     pub db: SessionDb,
     pub registry: Arc<Registry>,
     pub render_pool: RenderPool,
+    pub gif_pool: GifExportPool,
     pub tracker: TaskTracker,
     pub shutdown: CancellationToken,
 }
@@ -163,11 +184,13 @@ impl SessionManager {
         tracker: TaskTracker,
         shutdown: CancellationToken,
     ) -> Self {
+        let gif_pool = GifExportPool::from_runner_config(runner.config());
         Self {
             runner,
             db,
             registry,
             render_pool,
+            gif_pool,
             tracker,
             shutdown,
         }
@@ -181,6 +204,16 @@ impl SessionManager {
             Ok(n) if n > 0 => warn!(closed = n, "marked stale sessions closed on startup"),
             Ok(_) => {}
             Err(e) => warn!("failed to reconcile DB stale sessions: {e}"),
+        }
+        match self.db.reconcile_stale_recordings(now).await {
+            Ok(stale) => {
+                for (id, path) in stale {
+                    if let Ok(meta) = tokio::fs::metadata(&path).await {
+                        let _ = self.db.update_recording_size(&id, meta.len()).await;
+                    }
+                }
+            }
+            Err(e) => warn!("failed to reconcile stale recordings: {e}"),
         }
         let cfg = self.runner.config();
         if let Err(e) = ZellijCtl::reconcile_orphan_dirs(&cfg.state_root, &cfg.systemctl).await {
@@ -228,6 +261,8 @@ impl SessionManager {
             .await
             .map_err(|e| GatewayError::Internal(format!("db insert: {e}")))?;
 
+        let recorder = self.start_session_recorder(&session_id, &input).await;
+
         let spec = SandboxSpec {
             session_id: session_id.clone(),
             workspace: workspace_path,
@@ -237,9 +272,14 @@ impl SessionManager {
                 rows: input.initial_rows,
             },
         };
-        let mut handle = match self.runner.spawn(spec).await {
+        let mut handle = match self
+            .runner
+            .spawn_with_recorder(spec, recorder.clone())
+            .await
+        {
             Ok(h) => h,
             Err(e) => {
+                cleanup_aborted_recorder(&recorder).await;
                 let _ = self.db.mark_closed(&session_id, unix_ms()).await;
                 return Err(e.into());
             }
@@ -247,6 +287,7 @@ impl SessionManager {
 
         let Some(anchor) = handle.anchor_arc() else {
             let _ = handle.destroy().await;
+            cleanup_aborted_recorder(&recorder).await;
             let _ = self.db.mark_closed(&session_id, unix_ms()).await;
             return Err(GatewayError::Internal("anchor client not attached".into()));
         };
@@ -254,8 +295,22 @@ impl SessionManager {
 
         if let Err(e) = self.db.set_state(&session_id, SessionState::Running).await {
             let _ = handle.destroy().await;
+            cleanup_aborted_recorder(&recorder).await;
             let _ = self.db.mark_closed(&session_id, unix_ms()).await;
             return Err(GatewayError::Internal(format!("db update: {e}")));
+        }
+
+        if let Some(rec) = &recorder {
+            self.persist_initial_recording(
+                &session_id,
+                input.name.as_deref(),
+                &workspace_str,
+                input.initial_cols,
+                input.initial_rows,
+                created_ms,
+                rec,
+            )
+            .await;
         }
 
         let (state_tx, state_rx) = watch::channel(SessionState::Running);
@@ -312,6 +367,72 @@ impl SessionManager {
             workspace: workspace_str,
             topology,
         })
+    }
+
+    async fn start_session_recorder(
+        &self,
+        session_id: &SessionId,
+        input: &CreateSessionInput,
+    ) -> Option<Arc<CastRecorder>> {
+        if !input.record {
+            return None;
+        }
+        let cfg = self.runner.config();
+        let cast_path = cfg
+            .recordings_dir
+            .join(format!("{}.cast", session_id.as_str()));
+        let rec_cfg = CastRecorderConfig {
+            session_id: session_id.clone(),
+            path: cast_path,
+            initial_cols: input.initial_cols,
+            initial_rows: input.initial_rows,
+            idle_time_limit: Some(2.0),
+            max_bytes: cfg.max_recording_bytes,
+            title: input.name.clone(),
+        };
+        match tokio::task::spawn_blocking(move || CastRecorder::start(rec_cfg)).await {
+            Ok(Ok(rec)) => Some(Arc::new(rec)),
+            Ok(Err(e)) => {
+                warn!(%session_id, "failed to start cast recorder (continuing without recording): {e}");
+                None
+            }
+            Err(e) => {
+                warn!(%session_id, "cast recorder join error: {e}");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_initial_recording(
+        &self,
+        session_id: &SessionId,
+        name: Option<&str>,
+        workspace: &str,
+        initial_cols: u16,
+        initial_rows: u16,
+        created_ms: i64,
+        rec: &CastRecorder,
+    ) {
+        let stats = rec.stats();
+        let row = PersistedRecording {
+            session_id: session_id.clone(),
+            name: name.map(str::to_owned),
+            workspace: workspace.to_owned(),
+            cast_path: rec.path().to_string_lossy().into_owned(),
+            status: RecordingStatus::Recording,
+            initial_cols,
+            initial_rows,
+            max_cols: stats.max_cols,
+            max_rows: stats.max_rows,
+            size_bytes: stats.bytes_written,
+            duration_ms: stats.duration_ms,
+            created_at_ms: u64::try_from(created_ms).unwrap_or(0),
+            ended_at_ms: None,
+        };
+        if let Err(e) = self.db.insert_recording(&row).await {
+            warn!(%session_id, "failed to persist recording metadata: {e}");
+        }
     }
 
     async fn resolve_create_workspace(
@@ -496,6 +617,11 @@ impl SessionManager {
         let wait_cfg = input.wait.unwrap_or_default();
         wait_cfg.validate()?;
 
+        if let Ok(rt) = self.require_running(&input.target.session_id) {
+            rt.anchor
+                .record_marker(&format!("mcp:send_input (pane {})", input.target.pane_id.0));
+        }
+
         self.write_and_wait(
             &input.target.session_id,
             input.target.pane_id,
@@ -510,6 +636,13 @@ impl SessionManager {
         input.validate()?;
         let wait_cfg = input.wait.unwrap_or_default();
         wait_cfg.validate()?;
+
+        if let Ok(rt) = self.require_running(&input.target.session_id) {
+            rt.anchor.record_marker(&format!(
+                "mcp:run_command (pane {})",
+                input.target.pane_id.0
+            ));
+        }
 
         let (payload, nonce) = if input.capture_exit_code {
             let n = &uuid::Uuid::now_v7().simple().to_string()[..8];
@@ -597,6 +730,12 @@ impl SessionManager {
             ActionOp::NewTab => trimmed.parse::<u32>().ok().map(TabId),
             _ => input.tab_id,
         };
+        let marker = match (pane_id, tab_id) {
+            (Some(pid), _) => format!("mcp:action:{:?} (pane {})", input.op, pid.0),
+            (None, Some(tid)) => format!("mcp:action:{:?} (tab {})", input.op, tid.0),
+            (None, None) => format!("mcp:action:{:?}", input.op),
+        };
+        rt.anchor.record_marker(&marker);
         Ok(ActionResult {
             session_id: input.session_id,
             op: input.op,
@@ -681,6 +820,107 @@ impl SessionManager {
         snap.elapsed_ms = Some(outcome.elapsed_ms);
         Ok(snap)
     }
+
+    /// Keyset-paginated recordings list (newest first), overlaying live atomic
+    /// stats for still-running sessions. O(log N + limit).
+    pub async fn list_recordings(
+        &self,
+        before: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<RecordingSummary>, GatewayError> {
+        let rows = self
+            .db
+            .list_recordings_page(before, limit)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("db list recordings: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| self.overlay_live_recording(r.to_summary()))
+            .collect())
+    }
+
+    /// Fetches a single recording summary + its `.cast` path on disk.
+    pub async fn get_recording(
+        &self,
+        id: &SessionId,
+    ) -> Result<(RecordingSummary, std::path::PathBuf), GatewayError> {
+        let row = self
+            .db
+            .get_recording(id)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("db get recording: {e}")))?
+            .ok_or(GatewayError::NotFound)?;
+        let path = std::path::PathBuf::from(&row.cast_path);
+        let summary = self.overlay_live_recording(row.to_summary());
+        Ok((summary, path))
+    }
+
+    /// Flushes a live recording (bounded) before serving `.cast` or exporting GIF.
+    pub async fn flush_recording_if_active(&self, id: &SessionId) {
+        let rec = self.registry.get(id).and_then(|e| {
+            e.runtime
+                .as_ref()
+                .and_then(|rt| rt.anchor.recorder().cloned())
+        });
+        if let Some(rec) = rec {
+            let _ = tokio::task::spawn_blocking(move || {
+                rec.flush_blocking(Duration::from_millis(500));
+            })
+            .await;
+        }
+    }
+
+    /// Exports a recording to GIF via `agg` using fixed max-canvas dimensions.
+    pub async fn export_recording_gif(
+        &self,
+        id: &SessionId,
+        req: GifExportRequest,
+    ) -> Result<ExportedGif, GatewayError> {
+        let (_, path) = self.get_recording(id).await?;
+        self.flush_recording_if_active(id).await;
+        Ok(self.gif_pool.export_gif(path, req).await?)
+    }
+
+    /// Deletes a completed recording's DB row and `.cast` file. Refuses while active.
+    pub async fn delete_recording(&self, id: &SessionId) -> Result<(), GatewayError> {
+        if self.registry.get(id).is_some() {
+            return Err(GatewayError::Conflict(
+                "cannot delete recording while session is still running".into(),
+            ));
+        }
+        let Some(cast_path) = self
+            .db
+            .delete_recording(id)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("db delete recording: {e}")))?
+        else {
+            return Err(GatewayError::NotFound);
+        };
+        let _ = tokio::fs::remove_file(&cast_path).await;
+        Ok(())
+    }
+
+    fn overlay_live_recording(&self, mut summary: RecordingSummary) -> RecordingSummary {
+        if let Some(entry) = self.registry.get(&summary.session_id)
+            && let Some(rt) = &entry.runtime
+            && let Some(rec) = rt.anchor.recorder()
+        {
+            let st = rec.stats();
+            summary.max_cols = summary.max_cols.max(st.max_cols);
+            summary.max_rows = summary.max_rows.max(st.max_rows);
+            summary.size_bytes = st.bytes_written;
+            summary.duration_ms = st.duration_ms;
+            summary.truncated = st.truncated;
+            summary.status = if st.failed {
+                RecordingStatus::Failed
+            } else if st.truncated {
+                RecordingStatus::Truncated
+            } else {
+                RecordingStatus::Recording
+            };
+        }
+        summary
+    }
 }
 
 struct ActorCtx {
@@ -733,8 +973,38 @@ async fn run_session_actor(mut ctx: ActorCtx) {
         .db
         .set_state(&ctx.session_id, SessionState::Closing)
         .await;
+    let recorder = ctx.handle.anchor().and_then(|a| a.recorder().cloned());
     let destroy_res = ctx.handle.destroy().await.map_err(|e| e.to_string());
-    let _ = ctx.db.mark_closed(&ctx.session_id, unix_ms()).await;
+    let closed_ms = unix_ms();
+    if let Some(rec) = recorder {
+        let rec_flush = Arc::clone(&rec);
+        let _ = tokio::task::spawn_blocking(move || {
+            rec_flush.flush_blocking(Duration::from_secs(1));
+            rec_flush.finish();
+        })
+        .await;
+        let st = rec.stats();
+        let status = if st.failed {
+            RecordingStatus::Failed
+        } else if st.truncated {
+            RecordingStatus::Truncated
+        } else {
+            RecordingStatus::Completed
+        };
+        let _ = ctx
+            .db
+            .finalize_recording(
+                &ctx.session_id,
+                status,
+                st.max_cols,
+                st.max_rows,
+                st.bytes_written,
+                st.duration_ms,
+                closed_ms,
+            )
+            .await;
+    }
+    let _ = ctx.db.mark_closed(&ctx.session_id, closed_ms).await;
     ctx.registry.remove(&ctx.session_id);
     if let Some(reply) = close_reply {
         let _ = reply.send(destroy_res);
@@ -988,6 +1258,13 @@ fn unix_ms() -> i64 {
         .unwrap_or_default()
         .as_millis();
     i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+async fn cleanup_aborted_recorder(recorder: &Option<Arc<CastRecorder>>) {
+    if let Some(rec) = recorder {
+        rec.finish();
+        let _ = tokio::fs::remove_file(rec.path()).await;
+    }
 }
 
 #[cfg(test)]

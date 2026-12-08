@@ -38,6 +38,11 @@ fn dummy_runner_cfg(dir: &std::path::Path) -> RunnerConfig {
         ctl_timeout: Duration::from_secs(5),
         ctl_concurrency: 4,
         die_with_parent: true,
+        recordings_dir: dir.join("recordings"),
+        max_recording_bytes: sandbox_runner::DEFAULT_MAX_RECORDING_BYTES,
+        agg_bin: None,
+        agg_font_family: None,
+        agg_font_dir: None,
     }
 }
 

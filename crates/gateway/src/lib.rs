@@ -5,6 +5,7 @@ pub mod db;
 pub mod keys;
 pub mod mcp;
 pub mod prompts;
+pub mod recording;
 pub mod registry;
 pub mod render_pool;
 pub mod routes;

@@ -18,6 +18,7 @@ use crate::config::RunnerConfig;
 use crate::files;
 use crate::paths::SessionPaths;
 use crate::process::run_bounded;
+use crate::recorder::CastRecorder;
 use crate::spec::{self, SandboxSpec};
 use crate::zellij_ctl::ZellijCtl;
 use crate::{Result, SandboxError};
@@ -63,8 +64,17 @@ impl SandboxRunner {
     }
 
     /// Launches a sandbox and waits (bounded) for the READY handshake.
-    #[tracing::instrument(skip_all, fields(session_id = %spec.session_id))]
     pub async fn spawn(&self, spec: SandboxSpec) -> Result<SandboxHandle> {
+        self.spawn_with_recorder(spec, None).await
+    }
+
+    /// Launches a sandbox with an optional outer-PTY asciicast v2 recorder.
+    #[tracing::instrument(skip_all, fields(session_id = %spec.session_id))]
+    pub async fn spawn_with_recorder(
+        &self,
+        spec: SandboxSpec,
+        recorder: Option<Arc<CastRecorder>>,
+    ) -> Result<SandboxHandle> {
         let paths = self.paths(&spec.session_id);
         files::prepare(&paths, &self.cfg.shell).await?;
         let argv = spec::build_argv(&self.cfg, &spec, &paths, &self.usr_layout);
@@ -122,7 +132,10 @@ impl SandboxRunner {
         };
         let deadline = tokio::time::Instant::now() + self.cfg.spawn_timeout;
         let ready = match ready {
-            Ok(()) => self.attach_anchor(&mut handle, spec.size, deadline).await,
+            Ok(()) => {
+                self.attach_anchor(&mut handle, spec.size, recorder, deadline)
+                    .await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = ready {
@@ -143,15 +156,17 @@ impl SandboxRunner {
         &self,
         handle: &mut SandboxHandle,
         size: crate::anchor::TermSize,
+        recorder: Option<Arc<CastRecorder>>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let zellij = self.cfg.zellij_bin.clone();
         let paths = handle.paths.clone();
         let id = handle.session_id.clone();
-        let anchor =
-            tokio::task::spawn_blocking(move || AnchorClient::spawn(&zellij, &paths, &id, size))
-                .await
-                .map_err(|e| SandboxError::StartFailed(format!("anchor task: {e}")))??;
+        let anchor = tokio::task::spawn_blocking(move || {
+            AnchorClient::spawn(&zellij, &paths, &id, size, recorder)
+        })
+        .await
+        .map_err(|e| SandboxError::StartFailed(format!("anchor task: {e}")))??;
         let anchor = Arc::new(anchor);
         let mut anchor_rx = anchor.subscribe();
         handle.anchor = Some(anchor);
