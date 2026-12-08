@@ -30,8 +30,8 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const FLUSH_BYTES_THRESHOLD: usize = 8 * 1024;
 /// Default per-recording file size cap (100 MiB).
 pub const DEFAULT_MAX_RECORDING_BYTES: u64 = 100 * 1024 * 1024;
-/// Max bytes for a single MCP marker label.
-const MAX_MARKER_LEN: usize = 160;
+/// Max bytes for a single chapter marker label (O(1) per event, well below 1 MiB line cap).
+const MAX_MARKER_LEN: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct CastRecorderConfig {
@@ -146,7 +146,7 @@ impl CastRecorder {
         let thread = std::thread::Builder::new()
             .name(format!("cast-rec-{id_prefix}"))
             .spawn(move || {
-                run_writer_loop(sid, writer, rx, thread_counters, max_bytes);
+                run_writer_loop(&sid, writer, &rx, &thread_counters, max_bytes);
             })
             .map_err(|e| SandboxError::StartFailed(format!("cast recorder thread: {e}")))?;
 
@@ -420,10 +420,10 @@ fn format_event_line(elapsed_ms: u64, kind: &str, payload: &str, buf: &mut Strin
 
 #[allow(clippy::too_many_lines)]
 fn run_writer_loop(
-    session_id: SessionId,
+    session_id: &SessionId,
     mut writer: BufWriter<File>,
-    rx: mpsc::Receiver<CastEvent>,
-    counters: Arc<SharedCounters>,
+    rx: &mpsc::Receiver<CastEvent>,
+    counters: &Arc<SharedCounters>,
     max_bytes: u64,
 ) {
     let mut decoder = Utf8StreamDecoder::default();
@@ -608,5 +608,14 @@ mod tests {
         assert!(events.iter().any(|e| e[1] == "r" && e[2] == "80x24"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncates_long_utf8_markers_cleanly() {
+        let raw = format!("[shell] {}", "你".repeat(2000));
+        let sanitized = sanitize_marker(&raw);
+        assert!(sanitized.len() <= MAX_MARKER_LEN);
+        assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
+        assert!(sanitized.starts_with("[shell] "));
     }
 }

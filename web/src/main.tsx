@@ -14,6 +14,8 @@ const queryClient = new QueryClient({
 const router = createBrowserRouter([
   { path: '/', element: <Dashboard /> },
   { path: '/session/:sessionId', element: <LazySessionTerminal /> },
+  { path: '/replay/local', element: <LazySessionReplay /> },
+  { path: '/replay/local/:localId', element: <LazySessionReplay /> },
   { path: '/replay/:sessionId', element: <LazySessionReplay /> },
 ])
 

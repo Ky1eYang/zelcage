@@ -1,5 +1,6 @@
 //! Spawning and destroying sandboxes.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use protocol::SessionId;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::net::UnixDatagram;
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -117,6 +119,7 @@ impl SandboxRunner {
             cfg: Arc::clone(&self.cfg),
             ctl: self.ctl(&spec.session_id),
             anchor: None,
+            cmd_listener: None,
             destroyed: false,
         };
 
@@ -162,6 +165,7 @@ impl SandboxRunner {
         let zellij = self.cfg.zellij_bin.clone();
         let paths = handle.paths.clone();
         let id = handle.session_id.clone();
+        let has_recorder = recorder.is_some();
         let anchor = tokio::task::spawn_blocking(move || {
             AnchorClient::spawn(&zellij, &paths, &id, size, recorder)
         })
@@ -169,6 +173,9 @@ impl SandboxRunner {
         .map_err(|e| SandboxError::StartFailed(format!("anchor task: {e}")))??;
         let anchor = Arc::new(anchor);
         let mut anchor_rx = anchor.subscribe();
+        if has_recorder {
+            handle.cmd_listener = spawn_cmd_listener(&handle.paths.cmd_socket(), &anchor);
+        }
         handle.anchor = Some(anchor);
 
         // Wait briefly for the anchor client's first PTY frame so the bridge
@@ -243,6 +250,38 @@ fn truncate(s: &str) -> &str {
     &s[..end]
 }
 
+fn spawn_cmd_listener(
+    sock_path: &std::path::Path,
+    anchor: &Arc<AnchorClient>,
+) -> Option<JoinHandle<()>> {
+    let _ = std::fs::remove_file(sock_path);
+    let sock = match UnixDatagram::bind(sock_path) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(path = %sock_path.display(), "failed to bind shell cmd socket (continuing without shell markers): {e}");
+            return None;
+        }
+    };
+    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600));
+    let anchor = Arc::clone(anchor);
+    Some(tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match sock.recv(&mut buf).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    let cmd = String::from_utf8_lossy(&buf[..n]);
+                    anchor.record_shell_command(&cmd);
+                }
+                Err(e) => {
+                    debug!("shell cmd socket closed: {e}");
+                    break;
+                }
+            }
+        }
+    }))
+}
+
 /// A running sandbox. Owned by exactly one session actor.
 #[derive(Debug)]
 pub struct SandboxHandle {
@@ -255,6 +294,7 @@ pub struct SandboxHandle {
     cfg: Arc<RunnerConfig>,
     ctl: ZellijCtl,
     anchor: Option<Arc<AnchorClient>>,
+    cmd_listener: Option<JoinHandle<()>>,
     destroyed: bool,
 }
 
@@ -323,6 +363,9 @@ impl SandboxHandle {
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
+        if let Some(listener) = self.cmd_listener.take() {
+            listener.abort();
+        }
         self.logger.abort();
         files::cleanup(&self.paths).await?;
         self.destroyed = true;
@@ -335,6 +378,9 @@ impl Drop for SandboxHandle {
     fn drop(&mut self) {
         // Drop must not block: the child is SIGKILLed via kill_on_drop; directory
         // cleanup is left to the owner / startup reconciliation.
+        if let Some(listener) = self.cmd_listener.take() {
+            listener.abort();
+        }
         self.logger.abort();
         if !self.destroyed {
             warn!(session_id = %self.session_id, "SandboxHandle dropped without destroy()");

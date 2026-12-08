@@ -111,10 +111,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let mcp_auth = build_mcp_auth(&cli, token.as_ref())?;
 
-    let plugin_wasm = resolve_plugin_path(cli.plugin_wasm)?;
-    let init_bin = resolve_init_path(cli.init_bin)?;
+    let plugin_wasm = resolve_plugin_path(cli.plugin_wasm.clone())?;
+    let init_bin = resolve_init_path(cli.init_bin.clone())?;
     let mut runner_cfg = RunnerConfig::discover(plugin_wasm, init_bin)?;
-    if let Some(ws_root) = cli.workspace_root {
+    if let Some(ws_root) = cli.workspace_root.clone() {
         let expanded = expand_cli_tilde(ws_root)?;
         std::fs::create_dir_all(&expanded)
             .with_context(|| format!("create workspace root {}", expanded.display()))?;
@@ -132,8 +132,8 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| runner_cfg.workspace_root.clone());
         runner_cfg.allowed_workspace_roots = vec![runner_cfg.workspace_root.clone()];
     }
-    for root in cli.allowed_roots {
-        let expanded = expand_cli_tilde(root)?;
+    for root in &cli.allowed_roots {
+        let expanded = expand_cli_tilde(root.clone())?;
         let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
         if !runner_cfg.allowed_workspace_roots.contains(&canon) {
             runner_cfg.allowed_workspace_roots.push(canon);

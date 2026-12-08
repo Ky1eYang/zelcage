@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -27,7 +27,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 # async
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "signal"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "signal", "net"] }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 
 # system

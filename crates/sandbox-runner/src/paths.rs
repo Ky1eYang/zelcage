@@ -48,6 +48,18 @@ impl SessionPaths {
     pub fn host_permissions_file(&self) -> PathBuf {
         self.home_dir.join(PERMISSIONS_REL)
     }
+    pub fn host_bashrc(&self) -> PathBuf {
+        self.home_dir.join(".bashrc")
+    }
+    pub fn host_bash_profile(&self) -> PathBuf {
+        self.home_dir.join(".bash_profile")
+    }
+    pub fn host_zshrc(&self) -> PathBuf {
+        self.home_dir.join(".zshrc")
+    }
+    pub fn cmd_socket(&self) -> PathBuf {
+        self.socket_dir.join("cmd.sock")
+    }
 
     pub fn sandbox_config_file() -> PathBuf {
         Path::new(SANDBOX_HOME).join(CONFIG_REL)

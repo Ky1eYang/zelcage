@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="light" data-theme-mode="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="light dark" />
@@ -10,24 +10,25 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
     />
     <script>
       ;(() => {
         try {
           const pref = localStorage.getItem('zelcage.theme')
+          const mode = pref === 'dark' || pref === 'light' || pref === 'system' ? pref : 'light'
           const resolved =
-            pref === 'dark' || pref === 'light'
-              ? pref
-              : pref === 'system'
-                ? window.matchMedia('(prefers-color-scheme: dark)').matches
-                  ? 'dark'
-                  : 'light'
+            mode === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
                 : 'light'
+              : mode
           document.documentElement.dataset.theme = resolved
+          document.documentElement.dataset.themeMode = mode
           document.documentElement.style.colorScheme = resolved
         } catch {
           document.documentElement.dataset.theme = 'light'
+          document.documentElement.dataset.themeMode = 'light'
           document.documentElement.style.colorScheme = 'light'
         }
       })()

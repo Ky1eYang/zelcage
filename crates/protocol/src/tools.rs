@@ -299,8 +299,13 @@ mod tests {
         let i: CreateSessionInput = serde_json::from_str(r#"{"workspace":"my-app"}"#).unwrap();
         assert_eq!(i.workspace.as_deref(), Some("my-app"));
         assert_eq!((i.initial_cols, i.initial_rows), (120, 40));
-        assert!(!i.sandbox_policy.network_enabled);
+        assert!(i.sandbox_policy.network_enabled);
         i.validate().unwrap();
+
+        let offline: CreateSessionInput =
+            serde_json::from_str(r#"{"sandbox_policy":{"network_enabled":false}}"#).unwrap();
+        assert!(!offline.sandbox_policy.network_enabled);
+        offline.validate().unwrap();
     }
 
     #[test]

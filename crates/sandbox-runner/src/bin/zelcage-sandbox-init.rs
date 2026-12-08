@@ -10,8 +10,11 @@
 //! This is a dedicated single-purpose process: blocking calls are fine here.
 
 use std::io::Write as _;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+
+const MAX_EMIT_CMD_BYTES: usize = 4096;
 
 use clap::Parser;
 use rustix::io::Errno;
@@ -42,6 +45,15 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    let mut raw_args = std::env::args_os();
+    let _bin = raw_args.next();
+    if let Some(first) = raw_args.next()
+        && first == "emit-cmd"
+    {
+        emit_cmd(raw_args);
+        return ExitCode::SUCCESS;
+    }
+
     let args = Args::parse();
     protocol::SessionId::parse(&args.session).map_or_else(
         |e| {
@@ -50,6 +62,36 @@ fn main() -> ExitCode {
         },
         |_| run(&args),
     )
+}
+
+fn emit_cmd(mut args: impl Iterator<Item = std::ffi::OsString>) {
+    let Some(sock_path) = args.next() else {
+        return;
+    };
+    let mut cmd = String::new();
+    for part in args {
+        let s = part.to_string_lossy();
+        if !cmd.is_empty() {
+            cmd.push(' ');
+        }
+        cmd.push_str(&s);
+        if cmd.len() >= MAX_EMIT_CMD_BYTES {
+            break;
+        }
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut end = trimmed.len().min(MAX_EMIT_CMD_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Ok(sock) = UnixDatagram::unbound()
+        && sock.set_nonblocking(true).is_ok()
+    {
+        let _ = sock.send_to(&trimmed.as_bytes()[..end], PathBuf::from(sock_path));
+    }
 }
 
 fn run(args: &Args) -> ExitCode {

@@ -1,4 +1,4 @@
-import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react'
+import type { CSSProperties, InputHTMLAttributes, KeyboardEvent, ReactNode, RefObject } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { useTheme, type ThemePreference } from '../lib/theme.ts'
 
@@ -354,5 +354,28 @@ export function CommandDialog({ open, onClose, items }: CommandDialogProps) {
         )}
       </div>
     </dialog>
+  )
+}
+
+interface CheckboxProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> {
+  label: string
+}
+
+export function Checkbox({ label, className = '', ...inputProps }: CheckboxProps) {
+  return (
+    <label className={`mc-checkbox ${className}`.trim()}>
+      <input type="checkbox" className="mc-checkbox-input" {...inputProps} />
+      <span className="mc-checkbox-box" aria-hidden="true">
+        <svg viewBox="0 0 12 12" className="h-3 w-3" fill="none">
+          <path
+            d="M2.2 6.3 4.8 8.9 9.8 3.2"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="square"
+          />
+        </svg>
+      </span>
+      <span className="mc-mono text-xs text-[var(--text-2)]">{label}</span>
+    </label>
   )
 }

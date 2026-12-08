@@ -1,6 +1,6 @@
 # zelcage
 
-面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.4）。
+面向 Linux 的 Zellij 沙盒化人机协同终端与 MCP / Web 编排平台（v0.1.5）。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ### 核心特性
 
-* **多层 Linux 沙盒隔离**：每个会话由 `systemd-run --user --scope`（Cgroup v2 限制内存 / CPU / 进程数，并配置 `OOMPolicy=continue`）、`bubblewrap`（Mount / PID / IPC / UTS / Cgroup Namespace，默认 `--unshare-net` 断网，屏蔽 `~/.ssh`、`~/.aws` 等宿主敏感目录）及不可逆的 **Landlock LSM** 规则共同隔离。
+* **多层 Linux 沙盒隔离**：每个会话由 `systemd-run --user --scope`（Cgroup v2 限制内存 / CPU / 进程数，并配置 `OOMPolicy=continue`）、`bubblewrap`（Mount / PID / IPC / UTS / Cgroup Namespace，默认开启网络，支持手动关闭启用 `--unshare-net` 断网，屏蔽 `~/.ssh`、`~/.aws` 等宿主敏感目录）及不可逆的 **Landlock LSM** 规则共同隔离。
 * **无焦点干扰的后台 WASM 插件**：随会话配置自动加载 `zellij-bridge-plugin`（`wasm32-wasip1`），不占用可见分屏；Gateway 通过 `AnchorClient`（每会话唯一常驻 PTY `zellij attach`）保活插件、固定视口尺寸，并经 `zellij pipe` 完成拓扑查询、无焦点定向写入与只读回滚读取。
 * **外层 PTY 原生录制与自适应画布回放**：`AnchorClient` 原生将完整多 Pane/Tab/状态栏输出流与真实视口缩放记录为标准 **asciicast v2（`.cast`）**（自动过滤重绘抖动、支持脱敏 MCP 章节标记与单文件字节上限），Web 端内置 `asciinema-player` v3 固定最大画布回放，并支持通过 `agg` 流式预处理（最大画布 + 可选“先大后小”残影清屏 + Nerd Font 配置）导出高质量 GIF。
 * **无浏览器轻量终端渲染**：`term-render` 基于 `vt100` + `cosmic-text` + `tiny-skia` + `image-webp` 直接将 ANSI 屏幕状态渲染为 PNG / WebP（Base64）与纯文本预览，严禁改变人类视口尺寸。
@@ -161,7 +161,7 @@ cd web && pnpm dev
 
 ### 使用 MCP Server（`/mcp`）
 
-`/mcp` 端点实现 **MCP Streamable HTTP**（v0.1.4），支持 **Skills over MCP（SEP-2640，`io.modelcontextprotocol/skills`）**、**MCP Resources** 与 **MCP Prompts**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
+`/mcp` 端点实现 **MCP Streamable HTTP**（v0.1.5），支持 **Skills over MCP（SEP-2640，`io.modelcontextprotocol/skills`）**、**MCP Resources** 与 **MCP Prompts**，无 `attach` 工具，所有操作均通过 `session_id`（及 `tab_id` / `pane_id`）无状态寻址。
 
 #### 暴露的 9 个工具
 

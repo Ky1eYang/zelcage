@@ -31,9 +31,10 @@ function resolveTheme(pref: ThemePreference): ResolvedTheme {
   return 'light'
 }
 
-function applyResolvedTheme(resolved: ResolvedTheme): void {
+function applyResolvedTheme(resolved: ResolvedTheme, mode: ThemePreference): void {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.theme = resolved
+  document.documentElement.dataset.themeMode = mode
   // Inline style wins over the stylesheet so form controls and scrollbars follow
   // the resolved scheme even when the stored preference is `system`.
   document.documentElement.style.colorScheme = resolved
@@ -52,7 +53,7 @@ function ensureMediaWatcher(): void {
     const mq = window.matchMedia(DARK_QUERY)
     const onChange = () => {
       if (currentPref === 'system') {
-        applyResolvedTheme(resolveTheme('system'))
+        applyResolvedTheme(resolveTheme('system'), currentPref)
         emitChange()
       }
     }
@@ -66,13 +67,13 @@ function ensureMediaWatcher(): void {
     const next: ThemePreference =
       raw === 'light' || raw === 'dark' || raw === 'system' ? raw : 'light'
     currentPref = next
-    applyResolvedTheme(resolveTheme(currentPref))
+    applyResolvedTheme(resolveTheme(currentPref), currentPref)
     emitChange()
   })
 }
 
 if (typeof document !== 'undefined') {
-  applyResolvedTheme(resolveTheme(currentPref))
+  applyResolvedTheme(resolveTheme(currentPref), currentPref)
 }
 
 export function setThemePreference(next: ThemePreference): void {
@@ -82,7 +83,7 @@ export function setThemePreference(next: ThemePreference): void {
   } catch {
     // Ignore storage write errors.
   }
-  applyResolvedTheme(resolveTheme(next))
+  applyResolvedTheme(resolveTheme(next), next)
   emitChange()
 }
 

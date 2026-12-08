@@ -408,10 +408,10 @@ impl SessionDb {
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
 
-        row.map(decode_recording_row).transpose()
+        row.as_ref().map(decode_recording_row).transpose()
     }
 
-    /// Reverse-chronological keyset pagination using UUIDv7 `session_id` primary key.
+    /// Reverse-chronological keyset pagination using `UUIDv7` `session_id` primary key.
     /// Complexity: O(log N + limit).
     pub async fn list_recordings_page(
         &self,
@@ -460,7 +460,7 @@ impl SessionDb {
         };
 
         let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
+        for r in &rows {
             if let Ok(rec) = decode_recording_row(r) {
                 out.push(rec);
             }
@@ -485,7 +485,7 @@ impl SessionDb {
     }
 }
 
-fn decode_recording_row(r: sqlx::sqlite::SqliteRow) -> Result<PersistedRecording, sqlx::Error> {
+fn decode_recording_row(r: &sqlx::sqlite::SqliteRow) -> Result<PersistedRecording, sqlx::Error> {
     let sid: String = r.try_get("session_id")?;
     let session_id = SessionId::parse(&sid)
         .map_err(|e| sqlx::Error::Decode(Box::new(std::io::Error::other(e.to_string()))))?;

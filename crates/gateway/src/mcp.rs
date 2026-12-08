@@ -185,14 +185,18 @@ fn json_ok<T: Serialize>(value: &T) -> Result<CallToolResponse, McpError> {
 
 fn map_err(e: GatewayError) -> McpError {
     match e {
-        GatewayError::BadRequest(m) => McpError::invalid_params(m, None),
+        GatewayError::BadRequest(m) | GatewayError::Conflict(m) => {
+            McpError::invalid_params(m, None)
+        }
         GatewayError::NotFound => McpError::invalid_params("session not found", None),
         GatewayError::PaneNotFound(p) => {
             McpError::invalid_params(format!("pane {p} not found"), None)
         }
         GatewayError::Closing => McpError::invalid_params("session is closing", None),
+        GatewayError::NotImplemented(m) | GatewayError::Internal(m) => {
+            McpError::internal_error(m, None)
+        }
         GatewayError::Timeout => McpError::internal_error("operation timed out", None),
-        GatewayError::Internal(m) => McpError::internal_error(m, None),
     }
 }
 

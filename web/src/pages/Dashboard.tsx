@@ -1,7 +1,9 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import type { ChangeEvent, DragEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import {
+  Checkbox,
   CommandDialog,
   FrameReveal,
   HatchDivider,
@@ -14,6 +16,8 @@ import {
   createSession,
   deleteRecording,
   deleteSession,
+  formatBytes,
+  formatDuration,
   getGatewayInfo,
   getToken,
   listRecordings,
@@ -23,6 +27,7 @@ import {
   type RecordingStatus,
   type SessionSummary,
 } from '../lib/api.ts'
+import { readAndStoreCastFile, removeLocalCast, useLocalCasts } from '../lib/localCast.ts'
 import { useTheme } from '../lib/theme.ts'
 
 const RULER_SECTIONS = [
@@ -45,19 +50,6 @@ function formatMem(stats: CgroupStats | null): string {
 function formatCpu(stats: CgroupStats | null): string {
   if (!stats) return '—'
   return `${(stats.cpu_usage_usec / 1_000_000).toFixed(2)} s`
-}
-
-function formatDuration(ms: number): string {
-  const totalSec = Math.floor(ms / 1000)
-  const mins = Math.floor(totalSec / 60)
-  const secs = totalSec % 60
-  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
 }
 
 function recordingVisual(status: RecordingStatus): { color: string; symbol: string } {
@@ -95,6 +87,45 @@ export function Dashboard() {
   const recBefore = recCursors[recCursors.length - 1] ?? null
   const [hasToken, setHasToken] = useState(() => getToken() !== null)
   const [cmdOpen, setCmdOpen] = useState(false)
+  const castInputRef = useRef<HTMLInputElement>(null)
+  const [castErr, setCastErr] = useState<string | null>(null)
+  const [castDragging, setCastDragging] = useState(false)
+  const localCasts = useLocalCasts()
+
+  const handleCastFile = async (file: File) => {
+    setCastErr(null)
+    try {
+      const entry = await readAndStoreCastFile(file)
+      void navigate(`/replay/local/${encodeURIComponent(entry.id)}`)
+    } catch (err) {
+      setCastErr(err instanceof Error ? err.message : 'Failed to parse .cast file.')
+    }
+  }
+
+  const handleCastInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (file) void handleCastFile(file)
+  }
+
+  const handleCastDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return
+    e.preventDefault()
+    if (!castDragging) setCastDragging(true)
+  }
+
+  const handleCastDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setCastDragging(false)
+    }
+  }
+
+  const handleCastDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setCastDragging(false)
+    const file = e.dataTransfer.files[0]
+    if (file) void handleCastFile(file)
+  }
 
   const { data: info, isPending: infoPending } = useQuery({
     queryKey: ['gateway-info'],
@@ -200,7 +231,7 @@ export function Dashboard() {
                 <p className="mc-mono text-[11px] tracking-widest text-[var(--text-3)] uppercase">
                   Sandboxed Zellij Console
                 </p>
-                <h1 className="mt-1 text-2xl font-medium text-[var(--text)]">zelcage</h1>
+                <h1 className="mt-1 text-2xl font-semibold text-[var(--text)]">zelcage</h1>
                 <p className="mt-1 text-sm text-[var(--text-2)]">
                   Enter your gateway bearer token to inspect sessions and attach terminals.
                 </p>
@@ -261,8 +292,16 @@ export function Dashboard() {
       },
     })),
     {
+      id: 'replay-local',
+      label: 'Replay local .cast file…',
+      meta: 'local',
+      onSelect: () => {
+        void navigate('/replay/local')
+      },
+    },
+    {
       id: 'theme-light',
-      label: 'Appearance: Light (Ivory)',
+      label: 'Appearance: Light (Drafting Paper)',
       meta: 'theme',
       onSelect: () => setPreference('light'),
     },
@@ -353,7 +392,7 @@ export function Dashboard() {
               <p className="mc-mono text-xs tracking-widest text-[var(--text-3)] uppercase">
                 00 // Sandbox Control Surface
               </p>
-              <h1 className="mt-1 text-3xl font-medium text-[var(--text)] sm:text-4xl">
+              <h1 className="mt-1 text-3xl font-semibold text-[var(--text)] sm:text-4xl">
                 zelcage Sessions
               </h1>
               <p className="mt-1.5 max-w-[62ch] text-sm text-[var(--text-2)]">
@@ -421,7 +460,7 @@ export function Dashboard() {
           innerClassName="p-5 sm:p-6"
         >
           <div className="mb-4 flex items-baseline justify-between gap-2">
-            <h2 className="text-lg font-medium text-[var(--text)]">Create Session</h2>
+            <h2 className="text-lg font-semibold text-[var(--text)]">Create Session</h2>
             <span className="mc-mono text-[11px] text-[var(--text-3)]">cgroup v2 isolated</span>
           </div>
 
@@ -572,23 +611,8 @@ export function Dashboard() {
                     className="mc-input mc-mono mc-tabular min-h-8 w-20 py-1 text-xs"
                   />
                 </label>
-                <label className="inline-flex cursor-pointer items-center gap-2 select-none">
-                  <input
-                    name="network_enabled"
-                    type="checkbox"
-                    className="h-4 w-4 accent-[var(--accent)]"
-                  />
-                  <span className="mc-mono">Enable network</span>
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-2 select-none">
-                  <input
-                    name="record"
-                    type="checkbox"
-                    defaultChecked
-                    className="h-4 w-4 accent-[var(--accent)]"
-                  />
-                  <span className="mc-mono">Record session (.cast)</span>
-                </label>
+                <Checkbox name="network_enabled" defaultChecked label="Enable network" />
+                <Checkbox name="record" defaultChecked label="Record session (.cast)" />
               </div>
             </details>
           </form>
@@ -760,7 +784,12 @@ export function Dashboard() {
 
         <HatchDivider />
 
-        <div className="space-y-3">
+        <div
+          className="space-y-3"
+          onDragOver={handleCastDragOver}
+          onDragLeave={handleCastDragLeave}
+          onDrop={handleCastDrop}
+        >
           {recError ? (
             <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
               [ERR] {recError.message}
@@ -771,8 +800,56 @@ export function Dashboard() {
               [ERR] {deleteRecMut.error.message}
             </p>
           ) : null}
+          {castErr ? (
+            <p className="mc-mono text-xs" style={{ color: 'var(--deny)' }} role="alert">
+              [ERR] {castErr}
+            </p>
+          ) : null}
 
-          <FrameReveal id="recordings" label="FRAME 03 · RECORDINGS & REPLAY" delayMs={320}>
+          <FrameReveal
+            id="recordings"
+            label="FRAME 03 · RECORDINGS & REPLAY"
+            delayMs={320}
+            className={castDragging ? 'bg-[var(--bg-subtle)]' : ''}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
+              <div className="min-w-0">
+                <h2 className="text-lg font-semibold text-[var(--text)]">
+                  Recordings &amp; Replay
+                </h2>
+                <p className="mc-mono text-[11px] text-[var(--text-3)]">
+                  Gateway .cast recordings &amp; local asciicast v2/v3 upload
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="mc-mono hidden text-[11px] text-[var(--text-3)] sm:inline">
+                  {castDragging ? 'Drop .cast file to replay' : 'or drop .cast here'}
+                </span>
+                <input
+                  ref={castInputRef}
+                  type="file"
+                  accept=".cast,.txt,application/x-asciicast,application/json"
+                  onChange={handleCastInputChange}
+                  className="hidden"
+                  aria-label="Upload .cast file for replay"
+                />
+                <button
+                  type="button"
+                  onClick={() => castInputRef.current?.click()}
+                  className="mc-btn mc-btn-compact"
+                  data-testid="upload-cast-btn"
+                >
+                  <span className="mc-bracket-glyph" aria-hidden="true">
+                    [
+                  </span>
+                  Upload .cast
+                  <span className="mc-bracket-glyph" aria-hidden="true">
+                    ]
+                  </span>
+                </button>
+              </div>
+            </div>
+
             <div
               className="mc-scroll-pane overflow-x-auto"
               tabIndex={0}
@@ -792,16 +869,79 @@ export function Dashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {recordings.length === 0 ? (
+                  {recordings.length === 0 && localCasts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={7}
                         className="mc-mono px-4 py-10 text-center text-xs text-[var(--text-3)]"
                       >
-                        No recordings yet
+                        No recordings yet — upload a .cast file above or enable recording on a new
+                        session.
                       </td>
                     </tr>
                   ) : null}
+                  {localCasts.map((c) => (
+                    <tr key={c.id} data-local-cast-id={c.id}>
+                      <td className="mc-mono text-xs">
+                        <Link
+                          className="font-medium underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:decoration-[var(--accent)]"
+                          style={{ color: 'var(--accent)' }}
+                          to={`/replay/local/${encodeURIComponent(c.id)}`}
+                        >
+                          local · v{c.version}
+                        </Link>
+                      </td>
+                      <td className="max-w-[14rem] truncate text-[var(--text)]" title={c.name}>
+                        {c.title ?? c.name}
+                      </td>
+                      <td>
+                        <span
+                          className="mc-mono inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs"
+                          style={{ color: 'var(--idle)' }}
+                        >
+                          <span aria-hidden="true">◇</span>
+                          local
+                        </span>
+                      </td>
+                      <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                        {c.maxCols}×{c.maxRows}
+                      </td>
+                      <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                        {formatDuration(c.durationMs)}
+                      </td>
+                      <td className="mc-mono mc-tabular whitespace-nowrap text-xs text-[var(--text)]">
+                        {formatBytes(c.sizeBytes)}
+                      </td>
+                      <td className="space-x-2 text-right whitespace-nowrap">
+                        <Link
+                          to={`/replay/local/${encodeURIComponent(c.id)}`}
+                          className="mc-btn mc-btn-compact inline-flex"
+                        >
+                          <span className="mc-bracket-glyph" aria-hidden="true">
+                            [
+                          </span>
+                          Replay
+                          <span className="mc-bracket-glyph" aria-hidden="true">
+                            ]
+                          </span>
+                        </Link>
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-danger mc-btn-compact"
+                          onClick={() => removeLocalCast(c.id)}
+                          title="Remove uploaded .cast from browser memory"
+                        >
+                          <span className="mc-bracket-glyph" aria-hidden="true">
+                            [
+                          </span>
+                          Remove
+                          <span className="mc-bracket-glyph" aria-hidden="true">
+                            ]
+                          </span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                   {recordings.map((r) => {
                     const rv = recordingVisual(r.status)
                     return (

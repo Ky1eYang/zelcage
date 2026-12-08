@@ -48,7 +48,7 @@ pub fn list_prompts() -> ListPromptsResult {
                     .with_required(true),
                 PromptArgument::new("network_enabled")
                     .with_title("Enable Network")
-                    .with_description("Optional `true` or `false` (default `false`).")
+                    .with_description("Optional `true` or `false` (default `true`).")
                     .with_required(false),
             ]),
         )
@@ -140,7 +140,7 @@ fn build_workflow_prompt(args: &JsonObject) -> Result<GetPromptResult, McpError>
         |w| format!("`{w}` (resolved under `~/.zelcage/` if relative)"),
     );
     let task = required_str(args, "task")?;
-    let net_str = optional_str(args, "network_enabled")?.unwrap_or("false");
+    let net_str = optional_str(args, "network_enabled")?.unwrap_or("true");
     let network_enabled = match net_str {
         "true" => true,
         "false" => false,

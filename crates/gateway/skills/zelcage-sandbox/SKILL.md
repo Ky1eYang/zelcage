@@ -1,7 +1,7 @@
 ---
 name: zelcage-sandbox
 description: Operate sandboxed Zellij terminal sessions via zelcage MCP tools with focus-free targeting, structured waits, and human-observable workflows.
-version: "0.1.4"
+version: "0.1.5"
 allowed-tools:
   - create_session
   - close_session
@@ -51,7 +51,7 @@ Your Zellij panes are a **shared glass box** for human co-viewers, not a private
   - Use `run_command` for shell command lines (it appends a newline automatically).
   - Use `send_input` for interactive programs, partial input, or keystrokes (`keys: ["Ctrl+c"]`, `["Up", "Enter"]`, etc.)—it never appends an implicit newline.
 - **Sandbox defaults**:
-  - Network is disabled by default (`sandbox_policy.network_enabled: false`, `--unshare-net`). Only set `network_enabled: true` when package downloads or network calls are explicitly required.
+  - Network is enabled by default (`sandbox_policy.network_enabled: true`). Set `network_enabled: false` (`--unshare-net`) when strict offline isolation is required.
   - Prefer relative workspace subdirectories in `create_session` (e.g. `"workspace": "my-app"` or omit `workspace` completely to auto-create `<name>-<id8>` under `~/.zelcage/`). Only `workspace` persists on the host (excluding `~/.ssh`, `~/.aws`, etc.); cgroup memory/CPU/PIDs are bounded by `sandbox_policy`.
 
 ## 4. Progressive Disclosure References & Examples

@@ -128,7 +128,7 @@ cd web && pnpm install && pnpm lint && pnpm typecheck && pnpm build
 - 插件权限通过预写 `~/.cache/zellij/permissions.kdl`（键为插件**裸路径**，非 `file:` URL）授予，不得出现交互式权限弹窗。
 - `run_command` 默认 `capture_exit_code: false`。
 - 所有 wait 模式必须受 `timeout_ms` 约束，结果在同一响应附带 `SnapshotData` 与 `elapsed_ms`。
-- 沙盒内宿主敏感目录（`~/.ssh`、`~/.aws` 等）不可见；默认 `--unshare-net`。
+- 沙盒内宿主敏感目录（`~/.ssh`、`~/.aws` 等）不可见；默认开启网络（`sandbox_policy.network_enabled: true`），支持手动关闭启用 `--unshare-net`（IP/CIDR 级受控出口规划见 `docs/v0_2/plans/`）。
 - v0.1.0 不实现人工审批流程。
 
 ## 7. Agent 工作流程
@@ -137,3 +137,8 @@ cd web && pnpm install && pnpm lint && pnpm typecheck && pnpm build
 2. 小步提交，每步保证 `fmt` / `clippy -D warnings` / `test` 通过。
 3. 新增依赖须加到 `[workspace.dependencies]`，优先选择维护活跃、无 `unsafe` 泛滥的 crate。
 4. 遇到 §2 / §3 无法满足的场景，必须在代码中以 `// COMPLEXITY:` 或 `// CONCURRENCY:` 注释说明原因与上界，并在 PR 中标出。
+
+### 7.1 版本号治理规范（PATCH vs MINOR）
+
+- **小更新计划（PATCH + 1）**：每次增量功能、缺陷修复、体验优化等小更新计划完成交付时，统一将版本号 **PATCH 号 +1**（例如 `0.1.4` → `0.1.5`），并同步更新以下权威位置：`Cargo.toml`（`[workspace.package].version`）、`web/package.json`（`version`）、`README.md` 与 `crates/gateway/skills/*/SKILL.md`。
+- **大阶段推进（MINOR + 1）**：**禁止**在未经过完整里程碑收尾时擅自升级 MINOR 版本。仅当开发者在一个 MINOR 周期内完成 **review + 去熵**（归档/清理临时方案与冗余文档、归纳该 MINOR 下历次 PATCH 变更）并明确批准进入下一个版本周期时，才可将 **MINOR 号 +1** 且将 PATCH 归零（例如 `0.1.x` → `0.2.0`）。

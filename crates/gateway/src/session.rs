@@ -236,6 +236,7 @@ impl SessionManager {
             .ok_or_else(|| GatewayError::Internal("session runtime missing".into()))
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tracing::instrument(skip_all)]
     pub async fn create_session(
         &self,
@@ -279,7 +280,7 @@ impl SessionManager {
         {
             Ok(h) => h,
             Err(e) => {
-                cleanup_aborted_recorder(&recorder).await;
+                cleanup_aborted_recorder(recorder.as_ref()).await;
                 let _ = self.db.mark_closed(&session_id, unix_ms()).await;
                 return Err(e.into());
             }
@@ -287,7 +288,7 @@ impl SessionManager {
 
         let Some(anchor) = handle.anchor_arc() else {
             let _ = handle.destroy().await;
-            cleanup_aborted_recorder(&recorder).await;
+            cleanup_aborted_recorder(recorder.as_ref()).await;
             let _ = self.db.mark_closed(&session_id, unix_ms()).await;
             return Err(GatewayError::Internal("anchor client not attached".into()));
         };
@@ -295,7 +296,7 @@ impl SessionManager {
 
         if let Err(e) = self.db.set_state(&session_id, SessionState::Running).await {
             let _ = handle.destroy().await;
-            cleanup_aborted_recorder(&recorder).await;
+            cleanup_aborted_recorder(recorder.as_ref()).await;
             let _ = self.db.mark_closed(&session_id, unix_ms()).await;
             return Err(GatewayError::Internal(format!("db update: {e}")));
         }
@@ -618,8 +619,21 @@ impl SessionManager {
         wait_cfg.validate()?;
 
         if let Ok(rt) = self.require_running(&input.target.session_id) {
-            rt.anchor
-                .record_marker(&format!("mcp:send_input (pane {})", input.target.pane_id.0));
+            let pid = input.target.pane_id.0;
+            let text_part = input
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let keys_part =
+                (!input.keys.is_empty()).then(|| format!("keys: {}", input.keys.join(" ")));
+            let label = match (text_part, keys_part) {
+                (Some(t), Some(k)) => format!("[mcp:send_input p{pid}] {t} · {k}"),
+                (Some(t), None) => format!("[mcp:send_input p{pid}] {t}"),
+                (None, Some(k)) => format!("[mcp:send_input p{pid}] {k}"),
+                (None, None) => format!("[mcp:send_input p{pid}]"),
+            };
+            rt.anchor.record_marker(&label);
         }
 
         self.write_and_wait(
@@ -638,10 +652,8 @@ impl SessionManager {
         wait_cfg.validate()?;
 
         if let Ok(rt) = self.require_running(&input.target.session_id) {
-            rt.anchor.record_marker(&format!(
-                "mcp:run_command (pane {})",
-                input.target.pane_id.0
-            ));
+            rt.anchor
+                .record_mcp_command(input.target.pane_id.0, &input.command);
         }
 
         let (payload, nonce) = if input.capture_exit_code {
@@ -731,9 +743,9 @@ impl SessionManager {
             _ => input.tab_id,
         };
         let marker = match (pane_id, tab_id) {
-            (Some(pid), _) => format!("mcp:action:{:?} (pane {})", input.op, pid.0),
-            (None, Some(tid)) => format!("mcp:action:{:?} (tab {})", input.op, tid.0),
-            (None, None) => format!("mcp:action:{:?}", input.op),
+            (Some(pid), _) => format!("[mcp:action:{:?} p{}]", input.op, pid.0),
+            (None, Some(tid)) => format!("[mcp:action:{:?} t{}]", input.op, tid.0),
+            (None, None) => format!("[mcp:action:{:?}]", input.op),
         };
         rt.anchor.record_marker(&marker);
         Ok(ActionResult {
@@ -1260,7 +1272,7 @@ fn unix_ms() -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
-async fn cleanup_aborted_recorder(recorder: &Option<Arc<CastRecorder>>) {
+async fn cleanup_aborted_recorder(recorder: Option<&Arc<CastRecorder>>) {
     if let Some(rec) = recorder {
         rec.finish();
         let _ = tokio::fs::remove_file(rec.path()).await;

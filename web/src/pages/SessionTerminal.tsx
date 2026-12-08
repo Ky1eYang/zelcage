@@ -432,16 +432,14 @@ export function SessionTerminal() {
           </span>
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center border border-[var(--border-strong)] bg-[var(--surface)]">
+            <div className="mc-seg" role="radiogroup" aria-label="Terminal sizing mode">
               <button
                 type="button"
+                role="radio"
+                aria-checked={sizeMode === 'fit'}
                 onClick={handleFitClick}
                 data-testid="size-fit"
-                className={`mc-mono min-h-7 px-2.5 py-0.5 text-xs transition-colors ${
-                  sizeMode === 'fit'
-                    ? 'bg-[var(--ink)] text-[var(--ink-contrast)]'
-                    : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text)]'
-                }`}
+                className="mc-seg-item"
                 title="Auto-fit terminal to browser window"
               >
                 Fit
@@ -452,13 +450,11 @@ export function SessionTerminal() {
                   <button
                     key={p.label}
                     type="button"
+                    role="radio"
+                    aria-checked={active}
                     onClick={() => handlePresetClick(p.cols, p.rows)}
                     data-testid={`size-preset-${p.cols}x${p.rows}`}
-                    className={`mc-mono mc-tabular min-h-7 border-l border-[var(--border)] px-2 py-0.5 text-xs transition-colors ${
-                      active
-                        ? 'bg-[var(--ink)] text-[var(--ink-contrast)]'
-                        : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text)]'
-                    }`}
+                    className="mc-seg-item mc-tabular"
                   >
                     {p.label}
                   </button>

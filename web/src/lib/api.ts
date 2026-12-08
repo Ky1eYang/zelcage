@@ -209,3 +209,16 @@ export function wsProtocols(): string[] {
   const token = getToken()
   return token ? ['zelcage.v1', `bearer.${token}`] : ['zelcage.v1']
 }
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.floor(ms / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+}

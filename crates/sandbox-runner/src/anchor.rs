@@ -14,6 +14,7 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use protocol::SessionId;
@@ -30,6 +31,44 @@ pub const OUTPUT_CAPACITY: usize = 256;
 /// Input queue capacity (chunks).
 pub const INPUT_CAPACITY: usize = 64;
 const READ_BUF: usize = 16 * 1024;
+const MCP_CMD_DEDUP_WINDOW: Duration = Duration::from_millis(1500);
+const MAX_DEDUP_CMD_BYTES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct CommandDeduper {
+    last_mcp: Option<(String, Instant)>,
+}
+
+impl CommandDeduper {
+    fn note_mcp(&mut self, raw_cmd: &str, now: Instant) {
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut end = trimmed.len().min(MAX_DEDUP_CMD_BYTES);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.last_mcp = Some((trimmed[..end].to_owned(), now));
+    }
+
+    fn take_if_duplicate(&mut self, shell_cmd: &str, now: Instant) -> bool {
+        let Some((last, ts)) = &self.last_mcp else {
+            return false;
+        };
+        if now.saturating_duration_since(*ts) > MCP_CMD_DEDUP_WINDOW {
+            self.last_mcp = None;
+            return false;
+        }
+        let is_match = shell_cmd == last
+            || (shell_cmd.starts_with(last.as_str())
+                && shell_cmd[last.len()..].starts_with("; printf '\\n__ZC_EC_"));
+        if is_match {
+            self.last_mcp = None;
+        }
+        is_match
+    }
+}
 
 pub type Chunk = Arc<[u8]>;
 
@@ -49,6 +88,7 @@ pub struct AnchorClient {
     output: broadcast::Sender<Chunk>,
     exited: watch::Receiver<bool>,
     recorder: Option<Arc<CastRecorder>>,
+    deduper: Mutex<CommandDeduper>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -161,6 +201,7 @@ impl AnchorClient {
             output: out_tx,
             exited: exit_rx,
             recorder,
+            deduper: Mutex::new(CommandDeduper::default()),
             threads: vec![reader_thread, writer_thread],
         })
     }
@@ -239,6 +280,36 @@ impl AnchorClient {
         }
     }
 
+    /// Records an MCP `run_command` marker with full command text and remembers
+    /// it briefly so the in-sandbox shell hook does not emit a duplicate entry.
+    pub fn record_mcp_command(&self, pane_id: u32, raw_cmd: &str) {
+        let trimmed = raw_cmd.trim();
+        let label = if trimmed.is_empty() {
+            format!("[mcp:run_command p{pane_id}]")
+        } else {
+            format!("[mcp:run_command p{pane_id}] {trimmed}")
+        };
+        self.record_marker(&label);
+        if let Ok(mut d) = self.deduper.lock() {
+            d.note_mcp(trimmed, Instant::now());
+        }
+    }
+
+    /// Records a human/interactive shell command marker (`[shell] ...`) unless
+    /// it was just triggered by an identical MCP `run_command`.
+    pub fn record_shell_command(&self, raw_cmd: &str) {
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut d) = self.deduper.lock()
+            && d.take_if_duplicate(trimmed, Instant::now())
+        {
+            return;
+        }
+        self.record_marker(&format!("[shell] {trimmed}"));
+    }
+
     pub fn exited(&self) -> watch::Receiver<bool> {
         self.exited.clone()
     }
@@ -271,5 +342,31 @@ impl Drop for AnchorClient {
         self.kill();
         // Threads exit on EOF / channel close; detach them (joining could block).
         self.threads.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduper_suppresses_recent_mcp_and_exit_code_wrapper() {
+        let mut d = CommandDeduper::default();
+        let t0 = Instant::now();
+        d.note_mcp("cargo test", t0);
+
+        assert!(d.take_if_duplicate("cargo test", t0 + Duration::from_millis(100)));
+        // Second identical shell command is not suppressed once consumed.
+        assert!(!d.take_if_duplicate("cargo test", t0 + Duration::from_millis(200)));
+
+        d.note_mcp("ls -la", t0);
+        assert!(d.take_if_duplicate(
+            "ls -la; printf '\\n__ZC_EC_abcd1234_%d__\\n' $?",
+            t0 + Duration::from_millis(300)
+        ));
+
+        d.note_mcp("pwd", t0);
+        assert!(!d.take_if_duplicate("whoami", t0 + Duration::from_millis(100)));
+        assert!(!d.take_if_duplicate("pwd", t0 + Duration::from_secs(2)));
     }
 }

@@ -18,8 +18,8 @@ pub struct SandboxPolicy {
     #[serde(default = "d_tasks")]
     #[cfg_attr(feature = "schema", schemars(range(min = 16)))]
     pub tasks_max: u32,
-    /// Network isolation toggle (default `false`). When `false`, the sandbox runs in an isolated empty network namespace (`--unshare-net`) with no outbound connectivity; set `true` only when the task explicitly requires network access.
-    #[serde(default)]
+    /// Network isolation toggle (default `true`). When `false`, the sandbox runs in an isolated empty network namespace (`--unshare-net`) with no outbound connectivity; keep `true` (default) for network access or set `false` manually for offline isolation.
+    #[serde(default = "d_network")]
     pub network_enabled: bool,
 }
 
@@ -32,6 +32,9 @@ const fn d_cpu() -> u32 {
 const fn d_tasks() -> u32 {
     256
 }
+const fn d_network() -> bool {
+    true
+}
 
 impl Default for SandboxPolicy {
     fn default() -> Self {
@@ -39,7 +42,7 @@ impl Default for SandboxPolicy {
             memory_max_mb: d_memory(),
             cpu_quota_percent: d_cpu(),
             tasks_max: d_tasks(),
-            network_enabled: false,
+            network_enabled: d_network(),
         }
     }
 }
