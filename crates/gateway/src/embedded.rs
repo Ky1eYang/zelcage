@@ -49,22 +49,6 @@ pub fn extract_plugin_wasm(state_root: &Path) -> anyhow::Result<Option<PathBuf>>
     Ok(Some(path))
 }
 
-/// Extracts the embedded `zelcage-sandbox-init` binary into `state_root/assets/<hash>/`
-/// with executable permissions (`0o755`). Returns `Ok(None)` when built without embedded assets.
-pub fn extract_sandbox_init(state_root: &Path) -> anyhow::Result<Option<PathBuf>> {
-    if !generated::BUNDLED || generated::SANDBOX_INIT.is_empty() {
-        return Ok(None);
-    }
-    let path = extract_asset(
-        state_root,
-        generated::ASSETS_HASH,
-        "zelcage-sandbox-init",
-        generated::SANDBOX_INIT,
-        0o755,
-    )?;
-    Ok(Some(path))
-}
-
 fn extract_asset(
     state_root: &Path,
     hash: &str,

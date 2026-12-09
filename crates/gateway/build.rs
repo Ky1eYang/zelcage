@@ -1,11 +1,13 @@
-//! Unified Cargo build script for `zelcage-gateway`.
+//! Unified Cargo build script for `zelcage`.
 //!
 //! Strictly adheres to Cargo packaging rules:
 //! - Writes ONLY inside `OUT_DIR` (never mutates `web/dist/` or the outer `target/`).
-//! - Uses isolated `--target-dir` directories under `OUT_DIR` for nested Cargo builds
-//!   to avoid lockfile deadlocks with the outer Cargo invocation.
+//! - Uses an isolated `--target-dir` under `OUT_DIR` when building the WASM plugin
+//!   from a workspace checkout.
+//! - Supports `crates.io` tarballs out of the box via packaged `assets/zellij-bridge-plugin.wasm`
+//!   and `assets/web/` (staged by `scripts/stage-crate-assets.sh` before `cargo publish`).
 //! - Supports `ZELCAGE_SKIP_BUNDLE=1` (or `--no-default-features`) for fast Rust-only
-//!   dev/test loops, and `ZELCAGE_PREBUILT_{WASM,INIT,WEB_DIR}` for offline/CI builds.
+//!   dev/test loops, and `ZELCAGE_PREBUILT_{WASM,WEB_DIR}` for offline/CI builds.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -18,7 +20,6 @@ use std::process::Command;
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-env-changed=ZELCAGE_SKIP_BUNDLE");
     println!("cargo::rerun-if-env-changed=ZELCAGE_PREBUILT_WASM");
-    println!("cargo::rerun-if-env-changed=ZELCAGE_PREBUILT_INIT");
     println!("cargo::rerun-if-env-changed=ZELCAGE_PREBUILT_WEB_DIR");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
@@ -36,15 +37,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?);
     let workspace_root = find_workspace_root(&manifest_dir);
 
-    let wasm_path = resolve_or_build_wasm(&out_dir, workspace_root.as_deref())?;
-    let init_path = resolve_or_build_init(&out_dir, workspace_root.as_deref())?;
-    let web_dir = resolve_or_build_web(&out_dir, workspace_root.as_deref())?;
+    let wasm_path = resolve_or_build_wasm(&manifest_dir, &out_dir, workspace_root.as_deref())?;
+    let web_dir = resolve_or_build_web(&manifest_dir, &out_dir, workspace_root.as_deref())?;
 
     let wasm_bytes = fs::read(&wasm_path)
         .map_err(|e| format!("read bundled wasm {}: {e}", wasm_path.display()))?;
-    let init_bytes = fs::read(&init_path)
-        .map_err(|e| format!("read bundled init {}: {e}", init_path.display()))?;
-    let assets_hash = sha256_hex_prefix_16(&[&wasm_bytes, &init_bytes]);
+    let assets_hash = sha256_hex_prefix_16(&[&wasm_bytes]);
 
     let mut web_files = BTreeMap::new();
     collect_web_files(&web_dir, &web_dir, &mut web_files)?;
@@ -56,13 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    write_bundle_module(
-        &generated_rs,
-        &wasm_path,
-        &init_path,
-        &assets_hash,
-        &web_files,
-    )?;
+    write_bundle_module(&generated_rs, &wasm_path, &assets_hash, &web_files)?;
     Ok(())
 }
 
@@ -76,6 +68,7 @@ fn find_workspace_root(manifest_dir: &Path) -> Option<PathBuf> {
 }
 
 fn resolve_or_build_wasm(
+    manifest_dir: &Path,
     out_dir: &Path,
     workspace_root: Option<&Path>,
 ) -> Result<PathBuf, Box<dyn Error>> {
@@ -87,8 +80,16 @@ fn resolve_or_build_wasm(
         return Ok(canon);
     }
 
+    // Packaged crate tarball path (used by `cargo install zelcage` from crates.io).
+    let packaged = manifest_dir.join("assets/zellij-bridge-plugin.wasm");
+    if packaged.is_file() {
+        let canon = fs::canonicalize(&packaged)?;
+        println!("cargo::rerun-if-changed={}", canon.display());
+        return Ok(canon);
+    }
+
     let ws = workspace_root.ok_or(
-        "workspace root not found; set ZELCAGE_PREBUILT_WASM or disable the `bundle` feature",
+        "workspace root not found and packaged assets/zellij-bridge-plugin.wasm is missing; set ZELCAGE_PREBUILT_WASM or disable the `bundle` feature",
     )?;
     emit_rerun_paths(
         ws,
@@ -135,61 +136,8 @@ fn resolve_or_build_wasm(
     Ok(artifact)
 }
 
-fn resolve_or_build_init(
-    out_dir: &Path,
-    workspace_root: Option<&Path>,
-) -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(prebuilt) = env::var_os("ZELCAGE_PREBUILT_INIT") {
-        let p = PathBuf::from(prebuilt);
-        let canon = fs::canonicalize(&p)
-            .map_err(|e| format!("ZELCAGE_PREBUILT_INIT {}: {e}", p.display()))?;
-        println!("cargo::rerun-if-changed={}", canon.display());
-        return Ok(canon);
-    }
-
-    let ws = workspace_root.ok_or(
-        "workspace root not found; set ZELCAGE_PREBUILT_INIT or disable the `bundle` feature",
-    )?;
-    emit_rerun_paths(
-        ws,
-        &[
-            "crates/sandbox-runner/Cargo.toml",
-            "crates/sandbox-runner/src",
-            "crates/protocol/Cargo.toml",
-            "crates/protocol/src",
-        ],
-    );
-
-    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = out_dir.join("target-init");
-    let status = Command::new(cargo_bin)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(ws.join("Cargo.toml"))
-        .args([
-            "-p",
-            "zelcage-sandbox-runner",
-            "--bin",
-            "zelcage-sandbox-init",
-            "--release",
-        ])
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .status()
-        .map_err(|e| format!("failed to spawn cargo for zelcage-sandbox-init: {e}"))?;
-
-    if !status.success() {
-        return Err("building zelcage-sandbox-init failed".into());
-    }
-
-    let artifact = target_dir.join("release/zelcage-sandbox-init");
-    if !artifact.is_file() {
-        return Err(format!("expected init binary missing at {}", artifact.display()).into());
-    }
-    Ok(artifact)
-}
-
 fn resolve_or_build_web(
+    manifest_dir: &Path,
     out_dir: &Path,
     workspace_root: Option<&Path>,
 ) -> Result<PathBuf, Box<dyn Error>> {
@@ -201,8 +149,16 @@ fn resolve_or_build_web(
         return Ok(canon);
     }
 
+    // Packaged crate tarball path (used by `cargo install zelcage` from crates.io).
+    let packaged = manifest_dir.join("assets/web");
+    if packaged.join("index.html").is_file() {
+        let canon = fs::canonicalize(&packaged)?;
+        println!("cargo::rerun-if-changed={}", canon.display());
+        return Ok(canon);
+    }
+
     let ws = workspace_root.ok_or(
-        "workspace root not found; set ZELCAGE_PREBUILT_WEB_DIR or disable the `bundle` feature",
+        "workspace root not found and packaged assets/web/index.html is missing; set ZELCAGE_PREBUILT_WEB_DIR or disable the `bundle` feature",
     )?;
     let web_src_root = ws.join("web");
     emit_rerun_paths(
@@ -287,7 +243,6 @@ fn write_stub(dest: &Path) -> Result<(), Box<dyn Error>> {
     let stub = r#"pub const BUNDLED: bool = false;
 pub const ASSETS_HASH: &str = "";
 pub const PLUGIN_WASM: &[u8] = &[];
-pub const SANDBOX_INIT: &[u8] = &[];
 pub const WEB_FILES: &[(&str, &str, &[u8])] = &[];
 "#;
     fs::write(dest, stub)?;
@@ -297,7 +252,6 @@ pub const WEB_FILES: &[(&str, &str, &[u8])] = &[];
 fn write_bundle_module(
     dest: &Path,
     wasm_path: &Path,
-    init_path: &Path,
     assets_hash: &str,
     web_files: &BTreeMap<String, PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
@@ -308,11 +262,6 @@ fn write_bundle_module(
         code,
         "pub const PLUGIN_WASM: &[u8] = include_bytes!({:?});",
         wasm_path.to_string_lossy()
-    )?;
-    writeln!(
-        code,
-        "pub const SANDBOX_INIT: &[u8] = include_bytes!({:?});",
-        init_path.to_string_lossy()
     )?;
     writeln!(code, "pub const WEB_FILES: &[(&str, &str, &[u8])] = &[")?;
     for (rel, path) in web_files {

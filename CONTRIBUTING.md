@@ -41,8 +41,8 @@ cargo clippy -p zelcage-zellij-bridge-plugin --target wasm32-wasip1 -- -D warnin
 # Frontend checks
 cd web && pnpm lint && pnpm typecheck && pnpm build
 
-# Full single-binary release build (verifies build.rs bundling)
-cargo build --release -p zelcage-gateway
+# Full bundled release build (verifies build.rs bundling)
+cargo build --release -p zelcage
 ```
 
 If your Linux host supports `bwrap`, `systemd --user`, Landlock, and `zellij >= 0.46`, you can also run the ignored sandbox & MCP E2E tests:

@@ -12,7 +12,7 @@ This file defines the **mandatory engineering standards** for all AI agents and 
 | `crates/sandbox-runner` | `zelcage-sandbox-runner` (`lib: sandbox_runner`) | cgroup v2 (`systemd-run --user --scope`) + `bwrap` + Landlock, restricted egress proxy, PTY encoding transcoder, headless Zellij lifecycle |
 | `crates/zellij-bridge-plugin` | `zelcage-zellij-bridge-plugin` (`bin: zellij-bridge-plugin`) | Headless `wasm32-wasip1` background plugin providing topology and focus-free targeted writes over `zellij pipe` |
 | `crates/term-render` | `zelcage-term-render` (`lib: term_render`) | ANSI grid parsing → PNG/WebP + plain-text preview (pure CPU, synchronous API) |
-| `crates/gateway` | `zelcage-gateway` (`lib: gateway`, `bin: zelcage-gateway`) | `axum` + `tokio`, `rmcp` Streamable HTTP (`/mcp`), auth, SQLite registry, PTY bridge, Wait engine, unified `build.rs` bundler |
+| `crates/gateway` | `zelcage` (`lib: gateway`, `bins: zelcage, zelcage-sandbox-init`) | `axum` + `tokio`, `rmcp` Streamable HTTP (`/mcp`), auth, SQLite registry, PTY bridge, Wait engine, unified `build.rs` bundler |
 | `web/` | `zelcage-web` | React 19 + TypeScript + `@xterm/xterm` + Tailwind CSS v4 |
 
 Control plane (Gateway, outside sandbox) and execution plane (Zellij Server, inside sandbox) are **strictly separated**: `1 Session = 1 isolated Zellij Server = 1 Socket directory = 1 systemd scope`.
@@ -26,8 +26,8 @@ ZELCAGE_SKIP_BUNDLE=1 cargo clippy --workspace --all-targets -- -D warnings
 ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace
 # WASM plugin (host build compiles pure logic only; zellij-tile links only on wasm)
 cargo clippy -p zelcage-zellij-bridge-plugin --target wasm32-wasip1 -- -D warnings
-# Unified self-contained release build (bundles WASM, zelcage-sandbox-init, and web/dist into OUT_DIR)
-cargo build --release -p zelcage-gateway
+# Unified bundled release build (bundles WASM and web/dist into OUT_DIR, compiles zelcage + zelcage-sandbox-init)
+cargo build --release -p zelcage
 # Linux sandbox & MCP E2E tests (requires bwrap / systemd --user / zellij / Landlock)
 ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace -- --ignored --test-threads=1
 # Frontend

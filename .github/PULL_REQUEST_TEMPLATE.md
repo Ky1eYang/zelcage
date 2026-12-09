@@ -16,5 +16,5 @@
 - [ ] `ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace` passes
 - [ ] `cargo clippy -p zelcage-zellij-bridge-plugin --target wasm32-wasip1 -- -D warnings` passes
 - [ ] `cd web && pnpm lint && pnpm typecheck && pnpm build` passes (if `web/` touched)
-- [ ] `cargo build --release -p zelcage-gateway` passes (if packaging or assets touched)
+- [ ] `cargo build --release -p zelcage` passes (if packaging or assets touched)
 - [ ] Documentation / `THIRD_PARTY_NOTICES.md` updated if needed

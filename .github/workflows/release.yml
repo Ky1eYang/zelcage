@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux Release (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build bundled zelcage and zelcage-sandbox-init
+        run: cargo build --release --target ${{ matrix.target }} -p zelcage
+
+      - name: Package tarball for cargo-binstall and GitHub Releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="zelcage-${TAG}-${{ matrix.target }}.tar.gz"
+          STAGE="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/zelcage" "$STAGE/zelcage"
+          cp "target/${{ matrix.target }}/release/zelcage-sandbox-init" "$STAGE/zelcage-sandbox-init"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$STAGE/"
+          tar -C "$STAGE" -czf "$ARCHIVE" .
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          ls -lh "$ARCHIVE" "${ARCHIVE}.sha256"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            zelcage-*.tar.gz
+            zelcage-*.tar.gz.sha256
+          generate_release_notes: true

@@ -36,18 +36,25 @@
 bash scripts/preflight.sh
 ```
 
-### 编译与运行（单二进制）
+### 安装与运行
 
 ```bash
-# 编译自包含单二进制 zelcage-gateway（通过 build.rs 自动构建并内嵌 WASM / sandbox-init / Web UI）
-cargo build --release -p zelcage-gateway
+# 通过 Cargo (crates.io) 安装（自动安装 `zelcage` 与 `zelcage-sandbox-init`）
+cargo install zelcage
+
+# 或通过 cargo-binstall 直接拉取预编译 Linux 二进制
+cargo binstall zelcage
 
 # 启动（自动生成随机 Bearer Token 并打印在启动横幅中）
-./target/release/zelcage-gateway
+zelcage
+```
 
-# 或通过 Cargo 本地安装
-cargo install --path crates/gateway
-zelcage-gateway
+或从源码构建：
+
+```bash
+# 通过 build.rs 自动构建并内嵌 WASM / Web UI，同时产出 zelcage 与 zelcage-sandbox-init
+cargo build --release -p zelcage
+./target/release/zelcage
 ```
 
 浏览器打开 `http://127.0.0.1:7681` 访问 Web Dashboard，或将 MCP 客户端连接至 `http://127.0.0.1:7681/mcp`。
@@ -55,7 +62,7 @@ zelcage-gateway
 #### 开发与快速迭代
 
 ```bash
-# 跳过 WASM / init / Web 构建，快速执行纯 Rust 检查与测试
+# 跳过 WASM / Web 构建，快速执行纯 Rust 检查与测试
 ZELCAGE_SKIP_BUNDLE=1 cargo clippy --workspace --all-targets -- -D warnings
 ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace
 
@@ -63,11 +70,11 @@ ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace
 cargo clippy -p zelcage-zellij-bridge-plugin --target wasm32-wasip1 -- -D warnings
 
 # 前端热重载开发模式（Vite 自动代理 /api、/mcp、/ws 至 Gateway）
-ZELCAGE_SKIP_BUNDLE=1 cargo run -p zelcage-gateway -- --no-token
+ZELCAGE_SKIP_BUNDLE=1 cargo run -p zelcage -- --no-token
 cd web && pnpm dev
 ```
 
-离线或 CI 构建可通过 `ZELCAGE_PREBUILT_WASM`、`ZELCAGE_PREBUILT_INIT`、`ZELCAGE_PREBUILT_WEB_DIR` 注入预构建产物；传入 `--no-default-features` 可编译不含内嵌资源的轻量二进制。
+离线或 CI 构建可通过 `ZELCAGE_PREBUILT_WASM`、`ZELCAGE_PREBUILT_WEB_DIR` 注入预构建产物；传入 `--no-default-features` 可编译不含内嵌资源的轻量二进制。
 
 ---
 

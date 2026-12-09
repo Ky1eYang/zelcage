@@ -1,6 +1,6 @@
 [package]
-name = "zelcage-gateway"
-description = "zelcage control plane: HTTP/WS, MCP (Streamable HTTP), auth, registry, PTY bridge, and wait engine"
+name = "zelcage"
+description = "Sandboxed Linux terminal orchestration for human-AI co-viewing over Web & MCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,18 +12,28 @@ categories.workspace = true
 readme = "../../README.md"
 publish.workspace = true
 build = "build.rs"
+default-run = "zelcage"
 
 [lib]
 name = "gateway"
 path = "src/lib.rs"
 
 [[bin]]
-name = "zelcage-gateway"
+name = "zelcage"
 path = "src/main.rs"
+
+[[bin]]
+name = "zelcage-sandbox-init"
+path = "src/bin/zelcage-sandbox-init.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/zelcage-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [features]
 default = ["bundle"]
-# Build and embed zellij-bridge-plugin.wasm, zelcage-sandbox-init, and web/dist into a single binary.
+# Build and embed zellij-bridge-plugin.wasm and web/dist into the `zelcage` binary.
 bundle = []
 
 [dependencies]

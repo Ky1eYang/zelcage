@@ -38,7 +38,7 @@ impl From<NetworkModeArg> for NetworkMode {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "zelcage-gateway", version, about)]
+#[command(name = "zelcage", version, about)]
 struct Cli {
     /// Listen address (keep on loopback unless fronted by TLS).
     #[arg(long, env = "ZELCAGE_LISTEN", default_value = "127.0.0.1:7681")]
@@ -414,11 +414,6 @@ fn resolve_init_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
             .canonicalize()
             .with_context(|| format!("init binary {}", p.display()));
     }
-    if let Some(state_root) = default_state_root()
-        && let Some(extracted) = gateway::embedded::extract_sandbox_init(&state_root)?
-    {
-        return Ok(extracted);
-    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -438,9 +433,7 @@ fn resolve_init_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(found) = sandbox_runner::config::which("zelcage-sandbox-init") {
         return Ok(found.canonicalize()?);
     }
-    anyhow::bail!(
-        "zelcage-sandbox-init not found; pass --init-bin or build with the `bundle` feature"
-    )
+    anyhow::bail!("zelcage-sandbox-init not found alongside `zelcage` or in PATH; pass --init-bin")
 }
 
 fn default_state_root() -> Option<PathBuf> {

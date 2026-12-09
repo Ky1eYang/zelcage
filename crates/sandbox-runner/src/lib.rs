@@ -16,6 +16,7 @@ pub mod cgroup;
 pub mod config;
 pub mod egress;
 pub mod files;
+pub mod init_bin;
 pub mod landlock_rules;
 pub mod paths;
 pub mod process;

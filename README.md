@@ -36,18 +36,25 @@ Verify host capabilities first:
 bash scripts/preflight.sh
 ```
 
-### Build & Run (Single Binary)
+### Install & Run
 
 ```bash
-# Build self-contained zelcage-gateway (bundles WASM plugin, sandbox-init, and Web UI via build.rs)
-cargo build --release -p zelcage-gateway
+# Install via Cargo (crates.io) — installs `zelcage` and `zelcage-sandbox-init`
+cargo install zelcage
+
+# Or install prebuilt Linux binaries via cargo-binstall
+cargo binstall zelcage
 
 # Start with auto-generated Bearer token (printed in startup banner)
-./target/release/zelcage-gateway
+zelcage
+```
 
-# Or install locally with Cargo
-cargo install --path crates/gateway
-zelcage-gateway
+Or build from source:
+
+```bash
+# Build bundled `zelcage` + `zelcage-sandbox-init` via build.rs
+cargo build --release -p zelcage
+./target/release/zelcage
 ```
 
 Open `http://127.0.0.1:7681` for the Web Dashboard, or connect your MCP client to `http://127.0.0.1:7681/mcp`.
@@ -55,7 +62,7 @@ Open `http://127.0.0.1:7681` for the Web Dashboard, or connect your MCP client t
 #### Development & Fast Iteration
 
 ```bash
-# Fast Rust-only check/test without rebuilding WASM/init/web
+# Fast Rust-only check/test without rebuilding WASM/web
 ZELCAGE_SKIP_BUNDLE=1 cargo clippy --workspace --all-targets -- -D warnings
 ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace
 
@@ -63,11 +70,11 @@ ZELCAGE_SKIP_BUNDLE=1 cargo test --workspace
 cargo clippy -p zelcage-zellij-bridge-plugin --target wasm32-wasip1 -- -D warnings
 
 # Frontend dev server with HMR (proxies /api, /mcp, /ws to gateway)
-ZELCAGE_SKIP_BUNDLE=1 cargo run -p zelcage-gateway -- --no-token
+ZELCAGE_SKIP_BUNDLE=1 cargo run -p zelcage -- --no-token
 cd web && pnpm dev
 ```
 
-Prebuilt artifacts can also be injected into `build.rs` for offline/CI builds via `ZELCAGE_PREBUILT_WASM`, `ZELCAGE_PREBUILT_INIT`, and `ZELCAGE_PREBUILT_WEB_DIR`. Pass `--no-default-features` to compile `zelcage-gateway` without embedded assets.
+Prebuilt artifacts can also be injected into `build.rs` for offline/CI builds via `ZELCAGE_PREBUILT_WASM` and `ZELCAGE_PREBUILT_WEB_DIR`. Pass `--no-default-features` to compile `zelcage` without embedded assets.
 
 ---
 
@@ -122,7 +129,7 @@ Prebuilt artifacts can also be injected into `build.rs` for offline/CI builds vi
 | `crates/sandbox-runner` (`zelcage-sandbox-runner`) | Cgroup v2 + `bwrap` + Landlock runner, egress proxy, PTY transcoder, `zelcage-sandbox-init` |
 | `crates/zellij-bridge-plugin` (`zelcage-zellij-bridge-plugin`) | Headless `wasm32-wasip1` Zellij bridge plugin |
 | `crates/term-render` (`zelcage-term-render`) | Pure-Rust ANSI grid → PNG/WebP + text preview renderer |
-| `crates/gateway` (`zelcage-gateway`) | `axum` control plane, `build.rs` bundler, SQLite registry, `rmcp` `/mcp`, WS PTY bridge, Wait engine |
+| `crates/gateway` (`zelcage`) | `axum` control plane, `build.rs` bundler, SQLite registry, `rmcp` `/mcp`, WS PTY bridge, Wait engine |
 | `web/` | React 19 + TypeScript + Tailwind CSS v4 + `@xterm/xterm` Dashboard, terminal, and replay UI |
 
 ---
