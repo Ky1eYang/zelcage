@@ -172,10 +172,10 @@ impl ZellijCtl {
     }
 
     /// Startup reconciliation: stops any leftover `zelcage-*.scope` systemd
-    /// units and removes orphan `sockets/*` and `homes/*` directories under
+    /// units and removes orphan `sockets/*`, `homes/*`, and `net/*` directories under
     /// `state_root`. Safe to run once before accepting new sessions.
     pub async fn reconcile_orphan_dirs(state_root: &Path, systemctl: &Path) -> Result<()> {
-        for sub in ["sockets", "homes"] {
+        for sub in ["sockets", "homes", "net"] {
             let dir = state_root.join(sub);
             let mut entries = match tokio::fs::read_dir(&dir).await {
                 Ok(rd) => rd,

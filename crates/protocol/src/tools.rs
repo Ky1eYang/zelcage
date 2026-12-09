@@ -1,4 +1,4 @@
-//! MCP tool input types (v0.1.1). Field names and bounds mirror the protocol JSON Schema.
+//! MCP tool input types (v0.2.0). Field names and bounds mirror the protocol JSON Schema.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,9 @@ pub struct CreateSessionInput {
     /// Enable outer-PTY asciicast v2 recording for replay and GIF export (default `true`).
     #[serde(default = "d_true")]
     pub record: bool,
+    /// Default terminal character encoding for panes in this session (default `"utf-8"`). Supported values include `"utf-8"`, `"gbk"`, `"gb18030"`, `"big5"`, `"shift_jis"`, `"euc-jp"`, `"euc-kr"`, `"iso-8859-1"`, `"windows-1252"`, and `"koi8-r"`. Inside any pane, set `ZELCAGE_ENCODING=<enc>` to hot-switch in place or run `zc-enc <enc> [cmd...]` for a single command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 const fn d_cols() -> u16 {
@@ -56,6 +59,9 @@ impl CreateSessionInput {
         }
         check_range("initial_cols", self.initial_cols, 40, 300)?;
         check_range("initial_rows", self.initial_rows, 12, 120)?;
+        if let Some(enc) = &self.encoding {
+            crate::normalize_encoding_label(enc)?;
+        }
         self.sandbox_policy.validate()
     }
 }
@@ -63,19 +69,19 @@ impl CreateSessionInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionRef {
-    /// Target session ID (32-char lowercase hex; see `zelcage-guide` prompt).
+    /// Target session ID (32-char lowercase hex).
     pub session_id: SessionId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PaneRef {
-    /// Target session ID (see `zelcage-guide` prompt).
+    /// Target session ID.
     pub session_id: SessionId,
-    /// Optional tab ID hint (see `zelcage-guide` prompt).
+    /// Optional tab ID hint (`pane_id` is globally unique across tabs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<TabId>,
-    /// Target terminal pane ID (see `zelcage-guide` prompt).
+    /// Target terminal pane ID.
     pub pane_id: PaneId,
 }
 
@@ -150,10 +156,10 @@ pub struct SendInputInput {
     /// Raw UTF-8 text written directly to the target pane without appending a newline (max 64 KiB). At least one of `text` or `keys` is required; when both are supplied, `text` is written before `keys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Ordered list of key names (max 256) encoded to terminal control/escape sequences without moving human focus. Supported names: `Enter`/`Return`/`CR`, `LF`/`Newline`, `Tab`, `Shift+Tab`/`Backtab`, `Esc`/`Escape`, `Backspace`/`BS`, `Space`, `Up`/`Down`/`Left`/`Right`, `Home`/`End`, `Insert`, `Delete`/`Del`, `PageUp`/`PgUp`, `PageDown`/`PgDn`, `F1`..`F12`, `Ctrl+<a-z|@|[|\|]|^|_|?>` (also `Ctrl-<k>` / `C-<k>`), `Alt+<key>`, or single characters.
+    /// Ordered list of key names (max 256) encoded to terminal control/escape sequences without moving human focus. Supported names: `Enter`/`Return`/`CR`, `LF`/`Newline`, `Tab`, `Shift+Tab`/`Backtab`, `Esc`/`Escape`, `Backspace`/`BS`, `Space`, `Up`/`Down`/`Left`/`Right`, `Home`/`End`, `Insert`, `Delete`/`Del`, `PageUp`/`PgUp`, `PageDown`/`PgDn`, `F1`..`F12`, `Ctrl+<a-z|@|[|\|]|^|_|?>` (also `Ctrl-<k>` / `C-<k>`), `Alt+<key>`, or single characters. Examples: `["Ctrl+c"]`, `["Up", "Enter"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
-    /// Post-input wait strategy (default: `idle`; see `zelcage-guide` prompt).
+    /// Post-input wait strategy (default: `idle`; `regex` checks newly arrived output).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitConfig>,
 }
@@ -190,10 +196,10 @@ pub struct RunCommandInput {
     pub target: PaneRef,
     /// Shell command to run visibly in the target pane (1..=16384 bytes). A trailing newline is appended automatically. Prefer clear foreground commands that leave a readable trace for human co-viewers rather than hidden/silent subshells.
     pub command: String,
-    /// When `true`, appends a lightweight shell exit-code marker to populate `exit_code` in the response (default `false`). Only set `true` when the pane is at an interactive POSIX shell prompt—never inside a TUI, REPL, or nested prompt.
+    /// When `true`, appends a lightweight exit-code marker to populate `exit_code` if the command finishes before `wait` returns (omitted on `mode = "none"` or timeout; default `false`). Only set `true` at an interactive POSIX shell prompt—never inside a TUI, REPL, or nested prompt.
     #[serde(default)]
     pub capture_exit_code: bool,
-    /// Post-command wait strategy (default: `idle`; see `zelcage-guide` prompt).
+    /// Post-command wait strategy (default: `idle`; `regex` checks newly arrived output).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitConfig>,
 }
@@ -235,9 +241,9 @@ pub enum Direction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionInput {
-    /// Target session ID (see `zelcage-guide` prompt).
+    /// Target session ID.
     pub session_id: SessionId,
-    /// Target tab ID: required for `close_tab` and `rename_tab`; optional target tab for `new_pane`.
+    /// Tab ID: `close_tab`/`rename_tab` required; `new_pane` optional (focused); `new_tab` ignores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<TabId>,
     /// Target pane ID: required for `close_pane` and `rename_pane`.
@@ -245,7 +251,7 @@ pub struct ActionInput {
     pub pane_id: Option<PaneId>,
     /// Layout operation: `new_pane` (splits without stealing focus via `--no-focus`, returns `pane_id`), `close_pane` (requires `pane_id`), `new_tab` (returns `tab_id`), `close_tab` (requires `tab_id`), `rename_pane` (requires `pane_id` + `name`), `rename_tab` (requires `tab_id` + `name`).
     pub op: ActionOp,
-    /// Split direction for `op = "new_pane"`: `right` (horizontal split) or `down` (vertical split). Ignored by other operations.
+    /// Split direction for `op = "new_pane"`: `right` (side-by-side, vertical split line) or `down` (stacked, horizontal split line). Ignored by other operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<Direction>,
     /// Human-readable title for the pane or tab. Required for `rename_pane` and `rename_tab`; optional initial label for `new_pane` (applied stickily via `rename-pane` so shell prompts do not overwrite it) and `new_tab`. Always pick descriptive names (e.g. `build`, `tests`, `dev-server`) so human co-viewers can follow your work.
@@ -286,7 +292,7 @@ impl ActionInput {
 pub struct WaitForInput {
     #[serde(flatten)]
     pub target: PaneRef,
-    /// Wait strategy (`mode`, `idle_ms`, `fixed_ms`, `regex`, `timeout_ms`; see `zelcage-guide` prompt).
+    /// Wait strategy (`regex` checks current frame plus newly arrived output).
     pub wait: WaitConfig,
 }
 

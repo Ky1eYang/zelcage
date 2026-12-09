@@ -90,14 +90,14 @@ fn tool_defs() -> Vec<Tool> {
     vec![
         Tool::new(
             "create_session",
-            "Create an isolated Linux + headless Zellij session backed by a read-write workspace (relative to `~/.zelcage` or auto-created when omitted), returning `session_id`, resolved `workspace`, and the initial `tab_id`/`pane_id`. Pass a descriptive `name` so human co-viewers can identify the session in the Web Dashboard. Full parameter semantics & workflow rules: see the `zelcage-guide` prompt or `skill://zelcage-sandbox/SKILL.md`.",
+            "Create an isolated Linux + headless Zellij session and return `{ session_id, tab_id, pane_id, workspace, network_mode, topology }`. `network_mode` reports the session's active network isolation level (governed by gateway runtime policy; see `sandbox_policy.network_mode` and `NetworkMode` for `host` / `restricted_egress` / `disabled` differences). In `restricted_egress`, direct sockets and DNS are isolated and tools ignoring proxy env vars must bridge through preconfigured `HTTP_PROXY` / `ALL_PROXY` (e.g. via `socat`). Extended examples and workflows are also published via MCP Skills/Resources (legacy `tools/list`-only clients can rely on server instructions and parameter schemas directly).",
             schema_for::<CreateSessionInput>(),
         )
         .with_title("Create Sandboxed Zellij Session")
         .with_annotations(rw_non_destructive()),
         Tool::new(
             "close_session",
-            "Idempotently destroy a session's cgroup process tree, Zellij server, socket directory, and registry entry. Leave sessions open when human co-viewers still need to inspect terminal output unless teardown is requested.",
+            "Idempotently destroy a session's cgroup process tree, Zellij server, socket directory, and registry entry, returning `{ session_id, closed }`. Leave sessions open when human co-viewers still need to inspect output unless teardown is requested.",
             schema_for::<SessionRef>(),
         )
         .with_title("Close Sandbox Session")
@@ -110,35 +110,35 @@ fn tool_defs() -> Vec<Tool> {
         ),
         Tool::new(
             "get_topology",
-            "Read-only snapshot of all Zellij tabs and terminal panes (`tab_id`, `pane_id`, `title`, geometry, `is_focused`, `exited`, `exit_status`) in a session. Call this before mutating an existing session so you respect human focus (`is_focused`) and never target exited panes.",
+            "Read-only snapshot of all tabs and terminal panes (`is_focused`, `exited`, geometry, titles) in a session. Call before mutating an existing session so you respect human focus and avoid exited panes.",
             schema_for::<SessionRef>(),
         )
         .with_title("Get Session Topology")
         .with_annotations(ro()),
         Tool::new(
             "snapshot",
-            "Strictly read-only pane text (or ANSI) capture without resizing the viewport or changing focus. Returns current visible screen lines (or up to `lines` trailing scrollback lines) with `cols`, `rows`, and optional `cursor`.",
+            "Strictly read-only pane text (or raw ANSI) capture without resizing the viewport or moving human focus. Returns visible viewport lines (or trailing scrollback) with grid dimensions and optional cursor.",
             schema_for::<SnapshotInput>(),
         )
         .with_title("Read Pane Text Snapshot")
         .with_annotations(ro()),
         Tool::new(
             "screenshot",
-            "Strictly read-only rasterized PNG/WebP screenshot (returned as Base64 structured JSON + MCP image block) with optional `text_preview`, without resizing the viewport or moving human focus. Ideal for verifying TUIs, ANSI colors, and visual layout.",
+            "Strictly read-only rasterized pane screenshot (Base64 structured JSON + MCP image block) with optional plain-text preview, without resizing the viewport or moving human focus.",
             schema_for::<ScreenshotInput>(),
         )
         .with_title("Capture Pane Screenshot")
         .with_annotations(ro()),
         Tool::new(
             "send_input",
-            "Write raw UTF-8 `text` and/or named `keys` directly to a pane by `pane_id` without moving human focus and without appending an implicit newline. Use for interactive TUIs, REPLs, prompts, and control signals (e.g. `Ctrl+c`). Full `wait` and `keys` semantics: see `zelcage-guide` prompt.",
+            "Write raw text and/or control keys directly to the addressed pane without moving human focus and without appending an implicit newline, then wait and return `SnapshotData`.",
             schema_for::<SendInputInput>(),
         )
         .with_title("Send Raw Input or Keys to Pane")
         .with_annotations(rw_non_destructive()),
         Tool::new(
             "run_command",
-            "Execute a shell command visibly in the addressed pane (appends newline) without moving human focus, then wait and return a `SnapshotData`. Keep commands foreground and observable—avoid stealth redirects (`nohup ... >/dev/null 2>&1 &`) or clearing screen (`clear`/`reset`). Leave `capture_exit_code: false` inside TUIs/REPLs. Shared `session_id`/`pane_id`/`wait` details: see `zelcage-guide` prompt.",
+            "Execute a shell command visibly in the addressed pane (appends newline) without moving human focus, then wait and return `SnapshotData`. Keep commands foreground and observable—avoid stealth redirects or clearing the screen. In `restricted_egress` sessions, direct external sockets and DNS are blocked: route non-proxy-aware tools through preconfigured `HTTP_PROXY` / `ALL_PROXY` (e.g. `socat`).",
             schema_for::<RunCommandInput>(),
         )
         .with_title("Run Command Visibly in Pane")
@@ -151,7 +151,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         Tool::new(
             "action",
-            "Perform low-frequency Zellij layout operations (`new_pane`, `close_pane`, `new_tab`, `close_tab`, `rename_pane`, `rename_tab`). `new_pane` splits without stealing human focus (`--no-focus`) and locks its `name` stickily; `new_tab` supports `layout` presets (`single`, `two_col`, `left_right_stack`, `grid_2x2`) or raw KDL to build multi-pane tabs in one call. Always set descriptive `name` labels so human co-viewers can follow your work across panes.",
+            "Perform low-frequency Zellij pane and tab layout mutations and return `{ session_id, op, ok, tab_id, pane_id }`. `new_pane` splits without stealing human focus (`--no-focus`), while `new_tab` returns `tab_id` only (call `get_topology` to inspect newly created pane IDs); always assign descriptive names.",
             schema_for::<ActionInput>(),
         )
         .with_title("Manage Zellij Panes and Tabs")
@@ -164,7 +164,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         Tool::new(
             "wait_for",
-            "Passively wait without sending input until a pane becomes `idle`, matches a `regex`, or hits `timeout_ms`, returning a `SnapshotData` with `wait_status` and `elapsed_ms`. Shared `wait` semantics: see `zelcage-guide` prompt.",
+            "Passively wait without sending input until the addressed pane meets its wait condition or hits the timeout ceiling, returning `SnapshotData` with `wait_status` and `elapsed_ms`.",
             schema_for::<WaitForInput>(),
         )
         .with_title("Wait for Pane Idle or Regex")
@@ -215,7 +215,11 @@ impl ServerHandler for ZelcageMcp {
             concat!(
                 "Stateless Zellij sandbox orchestration (v",
                 env!("CARGO_PKG_VERSION"),
-                "). There is NO attach tool: call `create_session` (or `get_topology`) and address panes directly via `session_id` + `pane_id` without moving human focus. Keep all work transparent and observable to human co-viewers (name sessions/tabs/panes, use `action(op=\"new_tab\", layout=...)` for multi-pane layouts, run commands visibly in foreground panes, avoid silent background redirects or `clear`). Read prompt `zelcage-guide` or skill `skill://zelcage-sandbox/SKILL.md` (`skills/list` + `resources/read`) for shared parameter details (`session_id`, `tab_id`, `pane_id`, `wait`, `keys`) and worked examples."
+                "; 1 session = 1 headless Zellij server). There is NO attach tool: address panes statelessly via `session_id` + `pane_id`; pane writes/reads/splits never steal human focus. Keep work observable in foreground panes (name sessions/tabs/panes; avoid stealth background redirects or clearing the screen).\n",
+                "Shared parameters: `session_id` (32-char lowercase hex from `create_session`), `tab_id` & `pane_id` (stable numeric IDs from `create_session`/`get_topology`/`action`), and `wait` (post-action wait supporting `none`, `fixed_ms`, `idle` [default], or `regex`, bounded by `timeout_ms <= 120000`).\n",
+                "Network modes: sessions run in `host` (full host netns), `restricted_egress` (isolated netns + sanitized `/etc/hosts` & empty `/etc/resolv.conf` + host-managed proxy blocking LAN/host/IMDS CIDRs and DNS rebinding), or `disabled` (offline). `create_session` returns the effective `network_mode` (subject to the gateway's active runtime ceiling). Inside `restricted_egress`, proxy-unaware TCP tools (`telnet`, `ssh`, raw clients) cannot dial out directly and must bridge via preconfigured `HTTP_PROXY` or `ALL_PROXY` (e.g. `socat TCP-LISTEN:<port>,bind=127.0.0.1,reuseaddr PROXY:127.0.0.1:<host>:<port>,proxyport=${HTTP_PROXY##*:}`).\n",
+                "Output contract: wait-capable tools return `SnapshotData` (`{ session_id, tab_id, pane_id, cols, rows, cursor, text, wait_status, elapsed_ms, exit_code }`) where `wait_status` is `none | completed | idle | matched | timeout`; timeouts return `SnapshotData` with `wait_status = \"timeout\"` rather than an RPC error.\n",
+                "Capabilities: supports SEP-2640 Skills (`skills/list`, `skills/get`), MCP Resources (`resources/read`, `resources/directory/read` for `skill://zelcage-sandbox/SKILL.md` and `skill://zelcage-troubleshooting/SKILL.md`), and MCP Prompts (`prompts/get` for `zelcage-guide`, `zelcage-session-workflow`, `zelcage-debug-pane`). Legacy MCP clients that only support `tools/list` and `tools/call` can rely directly on these instructions and each tool's parameter schema."
             )
             .to_owned(),
         );
@@ -313,7 +317,11 @@ impl ServerHandler for ZelcageMcp {
         match request.name.as_ref() {
             "create_session" => {
                 let input: CreateSessionInput = parse_args(args)?;
-                let res = self.sessions.create_session(input).await.map_err(map_err)?;
+                let res = self
+                    .sessions
+                    .create_session_mcp(input)
+                    .await
+                    .map_err(map_err)?;
                 json_ok(&res)
             }
             "close_session" => {

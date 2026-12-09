@@ -1,11 +1,18 @@
 [package]
-name = "sandbox-runner"
-description = "cgroup v2 + bwrap + Landlock wrapper that spawns and destroys headless Zellij servers"
+name = "zelcage-sandbox-runner"
+description = "Linux cgroup v2, bubblewrap, and Landlock sandbox runner for headless Zellij servers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sandbox_runner"
+path = "src/lib.rs"
 
 [[bin]]
 name = "zelcage-sandbox-init"
@@ -18,10 +25,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 clap.workspace = true
 landlock.workspace = true
 rustix.workspace = true
 portable-pty.workspace = true
+encoding_rs.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

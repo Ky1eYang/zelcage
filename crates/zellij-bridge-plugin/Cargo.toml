@@ -1,11 +1,18 @@
 [package]
-name = "zellij-bridge-plugin"
-description = "Headless zellij plugin exposing topology and focus-free writes over `zellij pipe`"
+name = "zelcage-zellij-bridge-plugin"
+description = "Headless Zellij WASM plugin exposing topology and focus-free writes over zellij pipe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+name = "zellij_bridge_plugin"
+path = "src/lib.rs"
 
 [[bin]]
 name = "zellij-bridge-plugin"

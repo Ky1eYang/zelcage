@@ -14,13 +14,16 @@
 pub mod anchor;
 pub mod cgroup;
 pub mod config;
+pub mod egress;
 pub mod files;
 pub mod landlock_rules;
 pub mod paths;
 pub mod process;
+pub mod pty_enc;
 pub mod recorder;
 pub mod runner;
 pub mod spec;
+pub mod transcoder;
 pub mod zellij_ctl;
 
 pub use anchor::{AnchorClient, TermSize};

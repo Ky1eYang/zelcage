@@ -1,11 +1,18 @@
 [package]
-name = "protocol"
-description = "Shared DTOs and JSON Schemas for gateway, bridge plugin and web frontend"
+name = "zelcage-protocol"
+description = "Shared DTOs and JSON Schemas for zelcage gateway, bridge plugin, and web frontend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+name = "protocol"
+path = "src/lib.rs"
 
 [features]
 default = ["schema"]

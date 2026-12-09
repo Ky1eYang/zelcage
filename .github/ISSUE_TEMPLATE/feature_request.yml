@@ -1,0 +1,29 @@
+name: Feature Request
+description: Propose a new feature or enhancement for zelcage.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem or workflow limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, API/CLI surface, or UX.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any alternative approaches or trade-offs you considered.
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Security / Resource Impact
+      description: Any implications for Linux sandbox isolation, O(1) resource bounds, or MCP stateless addressing.

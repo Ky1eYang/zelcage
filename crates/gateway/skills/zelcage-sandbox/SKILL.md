@@ -1,7 +1,7 @@
 ---
 name: zelcage-sandbox
 description: Operate sandboxed Zellij terminal sessions via zelcage MCP tools with focus-free targeting, structured waits, and human-observable workflows.
-version: "0.1.5"
+version: "0.2.2"
 allowed-tools:
   - create_session
   - close_session
@@ -50,8 +50,9 @@ Your Zellij panes are a **shared glass box** for human co-viewers, not a private
 - **`run_command` vs `send_input`**:
   - Use `run_command` for shell command lines (it appends a newline automatically).
   - Use `send_input` for interactive programs, partial input, or keystrokes (`keys: ["Ctrl+c"]`, `["Up", "Enter"]`, etc.)—it never appends an implicit newline.
-- **Sandbox defaults**:
-  - Network is enabled by default (`sandbox_policy.network_enabled: true`). Set `network_enabled: false` (`--unshare-net`) when strict offline isolation is required.
+- **Sandbox defaults & network modes**:
+  - `create_session` returns `network_mode` (`host`, `restricted_egress`, or `disabled`). Gateway runtime settings govern the default and ceiling: MCP callers inherit the active policy when `network_mode` is omitted and cannot request a looser mode.
+  - In `restricted_egress` mode, LAN/host IPs and cloud IMDS are blocked, `/etc/resolv.conf` is blanked, and outbound connections go through preconfigured `HTTP_PROXY`/`HTTPS_PROXY` (HTTP CONNECT) and `ALL_PROXY` (`socks5h://...`). Tools that ignore proxy env vars (e.g. `telnet`, `ssh`, raw TCP tools) must tunnel through the local proxy port (e.g. `socat TCP-LISTEN:2323,bind=127.0.0.1,reuseaddr PROXY:127.0.0.1:<host>:<port>,proxyport="${HTTP_PROXY##*:}" & telnet 127.0.0.1 2323`). Set `sandbox_policy.network_mode: "disabled"` (or legacy `network_enabled: false`) when strict offline isolation is required.
   - Prefer relative workspace subdirectories in `create_session` (e.g. `"workspace": "my-app"` or omit `workspace` completely to auto-create `<name>-<id8>` under `~/.zelcage/`). Only `workspace` persists on the host (excluding `~/.ssh`, `~/.aws`, etc.); cgroup memory/CPU/PIDs are bounded by `sandbox_policy`.
 
 ## 4. Progressive Disclosure References & Examples

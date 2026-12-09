@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-flight check for Linux sandbox acceptance environment (docs/v0_1/acceptance.md).
+# Pre-flight check for Linux sandbox runtime prerequisites.
 set -euo pipefail
 
 fail() {

@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::anchor::AnchorClient;
 use crate::cgroup::{self, CgroupStats};
 use crate::config::RunnerConfig;
+use crate::egress::EgressProxyHandle;
 use crate::files;
 use crate::paths::SessionPaths;
 use crate::process::run_bounded;
@@ -79,8 +80,29 @@ impl SandboxRunner {
     ) -> Result<SandboxHandle> {
         let paths = self.paths(&spec.session_id);
         files::prepare(&paths, &self.cfg.shell).await?;
+        let egress_proxy = if matches!(
+            spec.policy.effective_network_mode(),
+            protocol::NetworkMode::RestrictedEgress
+        ) {
+            match EgressProxyHandle::start(
+                paths.egress_socket(),
+                &spec.policy.effective_egress_policy(),
+            ) {
+                Ok(proxy) => Some(proxy),
+                Err(e) => {
+                    let _ = files::cleanup(&paths).await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let argv = spec::build_argv(&self.cfg, &spec, &paths, &self.usr_layout);
         let Some((program, rest)) = argv.split_first() else {
+            if let Some(proxy) = egress_proxy {
+                proxy.shutdown().await;
+            }
+            let _ = files::cleanup(&paths).await;
             return Err(SandboxError::Config("empty argv".into()));
         };
         let mut cmd = Command::new(program);
@@ -97,6 +119,9 @@ impl SandboxRunner {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if let Some(proxy) = egress_proxy {
+                    proxy.shutdown().await;
+                }
                 let _ = files::cleanup(&paths).await;
                 return Err(e.into());
             }
@@ -120,6 +145,7 @@ impl SandboxRunner {
             ctl: self.ctl(&spec.session_id),
             anchor: None,
             cmd_listener: None,
+            egress_proxy,
             destroyed: false,
         };
 
@@ -295,12 +321,21 @@ pub struct SandboxHandle {
     ctl: ZellijCtl,
     anchor: Option<Arc<AnchorClient>>,
     cmd_listener: Option<JoinHandle<()>>,
+    egress_proxy: Option<EgressProxyHandle>,
     destroyed: bool,
 }
 
 impl SandboxHandle {
     pub fn ctl(&self) -> &ZellijCtl {
         &self.ctl
+    }
+
+    /// Hot-updates the host egress proxy policy for subsequent new connections.
+    pub fn update_egress_policy(&self, policy: &protocol::EgressPolicy) -> Result<()> {
+        let proxy = self.egress_proxy.as_ref().ok_or_else(|| {
+            SandboxError::Config("session does not run in restricted_egress mode".into())
+        })?;
+        proxy.update_policy(policy)
     }
 
     /// The persistent PTY client (Web terminal stream source).
@@ -366,6 +401,9 @@ impl SandboxHandle {
         if let Some(listener) = self.cmd_listener.take() {
             listener.abort();
         }
+        if let Some(proxy) = self.egress_proxy.take() {
+            proxy.shutdown().await;
+        }
         self.logger.abort();
         files::cleanup(&self.paths).await?;
         self.destroyed = true;
@@ -381,6 +419,7 @@ impl Drop for SandboxHandle {
         if let Some(listener) = self.cmd_listener.take() {
             listener.abort();
         }
+        drop(self.egress_proxy.take());
         self.logger.abort();
         if !self.destroyed {
             warn!(session_id = %self.session_id, "SandboxHandle dropped without destroy()");

@@ -516,3 +516,95 @@ async fn no_token_mode_allows_unauthenticated_api_ws_and_mcp() {
     shutdown.cancel();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn network_settings_and_cors_patch_routes() {
+    let dir = std::env::temp_dir().join(format!("zc-netrt-{}", uuid::Uuid::now_v7().simple()));
+    let (addr, shutdown) = spawn_test_server_with_cors(
+        McpAuth::Bearer(BearerToken::new("top-secret-token")),
+        &dir,
+        &["*".to_owned()],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    assert_eq!(
+        client
+            .get(format!("{base}/api/settings/network"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let put_resp = client
+        .put(format!("{base}/api/settings/network"))
+        .bearer_auth("top-secret-token")
+        .json(&serde_json::json!({
+            "default_network_mode": "restricted_egress",
+            "egress_policy": {
+                "allow_public_internet": true,
+                "allow_loopback_ports": [3000],
+                "deny_cidrs": ["203.0.113.0/24"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let updated: serde_json::Value = put_resp.json().await.unwrap();
+    assert_eq!(
+        updated["default_network_mode"],
+        serde_json::json!("restricted_egress")
+    );
+    assert_eq!(
+        updated["egress_policy"]["allow_loopback_ports"],
+        serde_json::json!([3000])
+    );
+
+    let info: serde_json::Value = client
+        .get(format!("{base}/api/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        info["default_network_mode"],
+        serde_json::json!("restricted_egress")
+    );
+
+    let preflight = client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/api/sessions/0193a1b2c3d47e8f9a0b1c2d3e4f5a6b/network"),
+        )
+        .header("Origin", "http://127.0.0.1:5173")
+        .header("Access-Control-Request-Method", "PATCH")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK);
+    let allow_methods = preflight
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(allow_methods.contains("PATCH"), "{allow_methods}");
+
+    let missing_session = client
+        .get(format!(
+            "{base}/api/sessions/0193a1b2c3d47e8f9a0b1c2d3e4f5a6b/network"
+        ))
+        .bearer_auth("top-secret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_session.status(), StatusCode::NOT_FOUND);
+
+    shutdown.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}

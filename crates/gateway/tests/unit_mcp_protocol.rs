@@ -160,14 +160,42 @@ async fn verify_initialize(client: &reqwest::Client, base: &str) {
         json!(true)
     );
     let instructions = init_res["instructions"].as_str().unwrap();
-    assert!(instructions.contains("zelcage-guide"));
-    assert!(instructions.contains("skill://zelcage-sandbox/SKILL.md"));
+    for needle in [
+        "NO attach",
+        "session_id",
+        "pane_id",
+        "tab_id",
+        "wait",
+        "timeout_ms <= 120000",
+        "SnapshotData",
+        "wait_status = \"timeout\"",
+        "network_mode",
+        "restricted_egress",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "skills/list",
+        "skills/get",
+        "resources/read",
+        "resources/directory/read",
+        "prompts/get",
+        "zelcage-guide",
+        "skill://zelcage-sandbox/SKILL.md",
+    ] {
+        assert!(
+            instructions.contains(needle),
+            "instructions missing `{needle}`"
+        );
+    }
 }
 
 async fn verify_tools_and_schemas(client: &reqwest::Client, base: &str) {
     let tools_msg = rpc_call(client, base, 2, "tools/list", json!({})).await;
     let tools = tools_msg["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
+    assert!(
+        tools.iter().all(|t| t["name"].as_str() != Some("attach")),
+        "MCP surface must never expose an `attach` tool"
+    );
 
     let find_tool = |name: &str| -> &Value {
         tools
@@ -175,6 +203,36 @@ async fn verify_tools_and_schemas(client: &reqwest::Client, base: &str) {
             .find(|t| t["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("missing tool `{name}`"))
     };
+
+    for readonly in ["snapshot", "screenshot"] {
+        let props = &find_tool(readonly)["inputSchema"]["properties"];
+        assert!(
+            props.get("resize").is_none(),
+            "{readonly} must remain strictly read-only without a `resize` parameter"
+        );
+    }
+
+    // No tool description or schema definition across all 9 tools should leak `zelcage-guide`.
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let serialized = serde_json::to_string(tool).unwrap();
+        assert!(
+            !serialized.contains("zelcage-guide"),
+            "tool `{name}` (description or schema) should not mention `zelcage-guide`"
+        );
+
+        let schema = &tool["inputSchema"];
+        for shared_prop in ["session_id", "pane_id", "tab_id", "wait"] {
+            if schema["properties"].get(shared_prop).is_some() {
+                let desc = prop_description(schema, shared_prop);
+                assert!(
+                    !desc.is_empty() && desc.len() <= 96,
+                    "tool `{name}` shared property `{shared_prop}` description length {} out of (0, 96]: {desc:?}",
+                    desc.len()
+                );
+            }
+        }
+    }
 
     for ro_name in ["get_topology", "snapshot", "screenshot", "wait_for"] {
         assert_eq!(
@@ -197,17 +255,31 @@ async fn verify_tools_and_schemas(client: &reqwest::Client, base: &str) {
         );
     }
 
-    // Shared parameters keep short descriptions pointing to `zelcage-guide`.
-    let run_schema = &find_tool("run_command")["inputSchema"];
-    assert!(prop_description(run_schema, "session_id").len() <= 96);
-    assert!(prop_description(run_schema, "pane_id").len() <= 96);
-    assert!(prop_description(run_schema, "tab_id").len() <= 96);
-    assert!(prop_description(run_schema, "wait").len() <= 96);
+    // Tool descriptions stay decoupled from parameter enums and examples.
+    let create_desc = find_tool("create_session")["description"].as_str().unwrap();
+    assert!(create_desc.contains("network_mode"));
+    assert!(create_desc.contains("HTTP_PROXY"));
+    assert!(create_desc.contains("ALL_PROXY"));
+    let run_desc = find_tool("run_command")["description"].as_str().unwrap();
+    assert!(run_desc.contains("restricted_egress"));
+    assert!(run_desc.contains("HTTP_PROXY"));
 
-    // Unique parameters keep detailed descriptions in the tool schema.
-    let create_schema = &find_tool("create_session")["inputSchema"];
-    assert!(prop_description(create_schema, "workspace").len() > 80);
-    assert!(prop_description(create_schema, "sandbox_policy").len() > 60);
+    let action_desc = find_tool("action")["description"].as_str().unwrap();
+    for preset in ["grid_2x2", "left_right_stack", "two_col"] {
+        assert!(
+            !action_desc.contains(preset),
+            "action tool description should not enumerate layout preset `{preset}`"
+        );
+    }
+    let send_desc = find_tool("send_input")["description"].as_str().unwrap();
+    assert!(!send_desc.contains("Ctrl+c"));
+
+    verify_parameter_schemas(&find_tool);
+}
+
+fn verify_parameter_schemas<'a>(find_tool: &impl Fn(&'a str) -> &'a Value) {
+    // Unique parameters keep detailed descriptions, enums, defaults, bounds, and examples in the tool schema.
+    verify_create_session_schema(&find_tool("create_session")["inputSchema"]);
 
     let snap_schema = &find_tool("snapshot")["inputSchema"];
     assert!(prop_description(snap_schema, "lines").len() > 80);
@@ -219,14 +291,113 @@ async fn verify_tools_and_schemas(client: &reqwest::Client, base: &str) {
 
     let send_schema = &find_tool("send_input")["inputSchema"];
     assert!(prop_description(send_schema, "keys").len() > 120);
+    assert!(prop_description(send_schema, "keys").contains("Ctrl+"));
+    let run_schema = &find_tool("run_command")["inputSchema"];
     assert!(prop_description(run_schema, "command").len() > 80);
     assert!(prop_description(run_schema, "capture_exit_code").len() > 80);
+    assert_eq!(
+        run_schema["properties"]["capture_exit_code"]["default"],
+        json!(false)
+    );
+
+    let wait_mode_json = serde_json::to_string(&run_schema["$defs"]["WaitMode"]).unwrap();
+    for mode in ["none", "fixed_ms", "idle", "regex"] {
+        assert!(
+            wait_mode_json.contains(mode),
+            "WaitMode schema missing variant `{mode}`"
+        );
+    }
+    let wait_cfg = &run_schema["$defs"]["WaitConfig"];
+    assert_eq!(
+        wait_cfg["properties"]["timeout_ms"]["maximum"],
+        json!(120_000)
+    );
+    assert!(
+        wait_cfg["description"].is_string() || prop_description(run_schema, "wait").len() <= 96
+    );
 
     let action_schema = &find_tool("action")["inputSchema"];
     assert!(prop_description(action_schema, "op").len() > 100);
-    assert!(prop_description(action_schema, "direction").len() > 60);
+    let op_json = serde_json::to_string(&action_schema["$defs"]["ActionOp"]).unwrap();
+    for op_variant in [
+        "new_pane",
+        "close_pane",
+        "new_tab",
+        "close_tab",
+        "rename_pane",
+        "rename_tab",
+    ] {
+        assert!(
+            op_json.contains(op_variant),
+            "ActionOp schema missing variant `{op_variant}`"
+        );
+    }
+    let dir_desc = prop_description(action_schema, "direction");
+    assert!(dir_desc.len() > 60);
+    assert!(dir_desc.contains("side-by-side"));
+    assert!(dir_desc.contains("vertical split line"));
+    assert!(dir_desc.contains("stacked"));
+    assert!(dir_desc.contains("horizontal split line"));
+    assert!(!dir_desc.contains("vertical split)"));
     assert!(prop_description(action_schema, "name").len() > 80);
     assert!(prop_description(action_schema, "layout").len() > 80);
+    assert!(prop_description(action_schema, "layout").contains("grid_2x2"));
+}
+
+fn verify_create_session_schema(create_schema: &Value) {
+    assert!(prop_description(create_schema, "workspace").len() > 80);
+    assert!(prop_description(create_schema, "sandbox_policy").len() > 60);
+    let policy_schema = &create_schema["$defs"]["SandboxPolicy"];
+    assert_eq!(
+        policy_schema["properties"]["network_enabled"]["default"],
+        json!(true)
+    );
+    assert_eq!(
+        policy_schema["properties"]["memory_max_mb"]["maximum"],
+        json!(1_048_576)
+    );
+    assert_eq!(
+        policy_schema["properties"]["cpu_quota_percent"]["maximum"],
+        json!(102_400)
+    );
+    assert_eq!(
+        policy_schema["properties"]["tasks_max"]["maximum"],
+        json!(65_536)
+    );
+    assert!(policy_schema["properties"]["network_mode"].is_object());
+    let net_mode_json = serde_json::to_string(&create_schema["$defs"]["NetworkMode"]).unwrap();
+    for needle in [
+        "disabled",
+        "restricted_egress",
+        "host",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "socat",
+    ] {
+        assert!(
+            net_mode_json.contains(needle),
+            "NetworkMode schema missing `{needle}`"
+        );
+    }
+    let egress_schema = &create_schema["$defs"]["EgressPolicy"];
+    for field in [
+        "allow_public_internet",
+        "allow_loopback_ports",
+        "deny_cidrs",
+    ] {
+        assert!(
+            egress_schema["properties"][field].is_object(),
+            "EgressPolicy schema missing field `{field}`"
+        );
+    }
+    assert_eq!(
+        egress_schema["properties"]["allow_public_internet"]["default"],
+        json!(true)
+    );
+    let enc_desc = prop_description(create_schema, "encoding");
+    assert!(enc_desc.len() > 60);
+    assert!(enc_desc.contains("utf-8"));
+    assert!(enc_desc.contains("gbk"));
 }
 
 async fn verify_skills(client: &reqwest::Client, base: &str) {

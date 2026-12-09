@@ -45,6 +45,7 @@ export interface SessionSummary {
   workspace: string
   initial_cols: number
   initial_rows: number
+  network_mode: NetworkMode
   created_at_ms: number
   state: 'starting' | 'running' | 'closing'
   stats: CgroupStats | null
@@ -55,10 +56,20 @@ export interface SessionPage {
   next_cursor: string | null
 }
 
+export type NetworkMode = 'host' | 'restricted_egress' | 'disabled'
+
+export interface EgressPolicy {
+  allow_public_internet?: boolean
+  allow_loopback_ports?: number[]
+  deny_cidrs?: string[]
+}
+
 export interface GatewayInfo {
   version: string
   auth_required: boolean
   gif_export_available?: boolean
+  default_network_mode?: NetworkMode
+  default_encoding?: string
 }
 
 export async function getGatewayInfo(signal?: AbortSignal): Promise<GatewayInfo> {
@@ -67,16 +78,95 @@ export async function getGatewayInfo(signal?: AbortSignal): Promise<GatewayInfo>
   return (await res.json()) as GatewayInfo
 }
 
+export interface NetworkDefaultsView {
+  default_network_mode: NetworkMode
+  egress_policy: {
+    allow_public_internet: boolean
+    allow_loopback_ports: number[]
+    deny_cidrs: string[]
+  }
+  builtin_deny_cidrs: string[]
+  host_protected_ips: string[]
+  protected_gateway_port?: number | null
+}
+
+export interface UpdateNetworkDefaultsInput {
+  default_network_mode: NetworkMode
+  egress_policy: {
+    allow_public_internet: boolean
+    allow_loopback_ports: number[]
+    deny_cidrs: string[]
+  }
+}
+
+export interface SessionNetworkView {
+  session_id: string
+  network_mode: NetworkMode
+  mutable: boolean
+  egress_policy?: {
+    allow_public_internet: boolean
+    allow_loopback_ports: number[]
+    deny_cidrs: string[]
+  } | null
+  builtin_deny_cidrs: string[]
+  host_protected_ips: string[]
+  protected_gateway_port?: number | null
+}
+
+export interface UpdateSessionNetworkInput {
+  egress_policy: {
+    allow_public_internet: boolean
+    allow_loopback_ports: number[]
+    deny_cidrs: string[]
+  }
+}
+
+export function getNetworkSettings(signal?: AbortSignal): Promise<NetworkDefaultsView> {
+  return apiFetch<NetworkDefaultsView>('/api/settings/network', signal ? { signal } : {})
+}
+
+export function updateNetworkSettings(
+  input: UpdateNetworkDefaultsInput,
+): Promise<NetworkDefaultsView> {
+  return apiFetch<NetworkDefaultsView>('/api/settings/network', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
+export function getSessionNetwork(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionNetworkView> {
+  return apiFetch<SessionNetworkView>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/network`,
+    signal ? { signal } : {},
+  )
+}
+
+export function updateSessionNetwork(
+  sessionId: string,
+  input: UpdateSessionNetworkInput,
+): Promise<SessionNetworkView> {
+  return apiFetch<SessionNetworkView>(`/api/sessions/${encodeURIComponent(sessionId)}/network`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  })
+}
+
 export interface CreateSessionInput {
   name?: string
   workspace?: string
   initial_cols?: number
   initial_rows?: number
+  encoding?: string
   sandbox_policy?: {
     memory_max_mb?: number
     cpu_quota_percent?: number
     tasks_max?: number
     network_enabled?: boolean
+    network_mode?: NetworkMode
+    egress_policy?: EgressPolicy
   }
   record?: boolean
 }
@@ -86,6 +176,7 @@ export interface CreateSessionResponse {
   tab_id: number
   pane_id: number
   workspace: string
+  network_mode: NetworkMode
 }
 
 export function listSessions(after: string | null, signal?: AbortSignal): Promise<SessionPage> {

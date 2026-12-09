@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal } from '@xterm/xterm'
@@ -5,7 +6,9 @@ import type { FormEvent } from 'react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { ThemeToggle } from '../components/BlueprintPrimitives.tsx'
-import { wsProtocols } from '../lib/api.ts'
+import { SessionNetworkModal } from '../components/NetworkPolicyPanel.tsx'
+import { getSessionNetwork, wsProtocols } from '../lib/api.ts'
+import { formatNetworkModeLabel, networkModeTone } from '../lib/network.ts'
 import { useTheme, XTERM_THEMES } from '../lib/theme.ts'
 
 type Status = 'connecting' | 'open' | 'closed'
@@ -118,6 +121,13 @@ export function SessionTerminal() {
   const viewportRef = useRef<HTMLDivElement>(null)
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
+  const [networkOpen, setNetworkOpen] = useState(false)
+  const { data: sessionNetwork } = useQuery({
+    queryKey: ['session-network', sessionId],
+    queryFn: ({ signal }) => getSessionNetwork(sessionId, signal),
+    enabled: Boolean(sessionId),
+    staleTime: 10_000,
+  })
   const resolvedThemeRef = useRef(resolved)
   const ctlRef = useRef<TermControl | null>(null)
   const modeRef = useRef<SizeMode>('fit')
@@ -474,6 +484,21 @@ export function SessionTerminal() {
               {dims.cols} × {dims.rows}
             </button>
 
+            <button
+              type="button"
+              onClick={() => setNetworkOpen(true)}
+              className="mc-btn mc-btn-compact mc-mono"
+              style={
+                sessionNetwork
+                  ? { color: networkModeTone(sessionNetwork.network_mode) }
+                  : undefined
+              }
+              title="Inspect or configure session network policy"
+            >
+              Net:{' '}
+              {sessionNetwork ? formatNetworkModeLabel(sessionNetwork.network_mode) : '…'}
+            </button>
+
             <Link
               to={`/replay/${sessionId}`}
               className="mc-btn mc-btn-compact"
@@ -595,6 +620,10 @@ export function SessionTerminal() {
           </div>
         </form>
       </dialog>
+      <SessionNetworkModal
+        sessionId={networkOpen ? sessionId : null}
+        onClose={() => setNetworkOpen(false)}
+      />
     </div>
   )
 }

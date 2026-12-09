@@ -9,12 +9,33 @@ use gateway::db::SessionDb;
 use gateway::registry::Registry;
 use gateway::render_pool::RenderPool;
 use gateway::routes::router;
-use gateway::session::SessionManager;
+use gateway::session::{GatewayEgressConfig, SessionManager};
 use jsonwebtoken::{Algorithm, DecodingKey};
+use protocol::{IpCidr, MAX_DENY_CIDRS, MAX_LOOPBACK_PORTS, NetworkMode, normalize_encoding_label};
 use sandbox_runner::{RunnerConfig, SandboxRunner};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::info;
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum NetworkModeArg {
+    #[value(name = "host")]
+    Host,
+    #[value(name = "restricted_egress")]
+    RestrictedEgress,
+    #[value(name = "disabled")]
+    Disabled,
+}
+
+impl From<NetworkModeArg> for NetworkMode {
+    fn from(arg: NetworkModeArg) -> Self {
+        match arg {
+            NetworkModeArg::Host => Self::Host,
+            NetworkModeArg::RestrictedEgress => Self::RestrictedEgress,
+            NetworkModeArg::Disabled => Self::Disabled,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "zelcage-gateway", version, about)]
@@ -75,6 +96,45 @@ struct Cli {
     #[arg(long = "agg-font-dir", env = "ZELCAGE_AGG_FONT_DIR")]
     agg_font_dir: Option<PathBuf>,
 
+    // --- Default Network / Egress Policy ---
+    /// Default sandbox network isolation mode (`host`, `restricted_egress`, or `disabled`).
+    #[arg(
+        long = "default-network-mode",
+        env = "ZELCAGE_DEFAULT_NETWORK_MODE",
+        value_enum,
+        default_value_t = NetworkModeArg::Host
+    )]
+    default_network_mode: NetworkModeArg,
+    /// Allow public internet egress in `restricted_egress` sessions (can be further disabled per session).
+    #[arg(
+        long = "egress-allow-public-internet",
+        env = "ZELCAGE_EGRESS_ALLOW_PUBLIC_INTERNET",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    egress_allow_public_internet: bool,
+    /// Comma-separated / repeatable host loopback ports allowed in `restricted_egress` sessions (also acts as ceiling).
+    #[arg(
+        long = "egress-allow-loopback-port",
+        env = "ZELCAGE_EGRESS_ALLOW_LOOPBACK_PORT",
+        value_delimiter = ','
+    )]
+    egress_allow_loopback_ports: Vec<u16>,
+    /// Comma-separated / repeatable extra CIDR ranges denied in all `restricted_egress` sessions.
+    #[arg(
+        long = "egress-deny-cidr",
+        env = "ZELCAGE_EGRESS_DENY_CIDR",
+        value_delimiter = ','
+    )]
+    egress_deny_cidrs: Vec<String>,
+    /// Default terminal character encoding for new sessions (default `utf-8`).
+    #[arg(
+        long = "default-encoding",
+        env = "ZELCAGE_DEFAULT_ENCODING",
+        default_value = "utf-8"
+    )]
+    default_encoding: String,
+
     // --- Optional OAuth2 for /mcp ---
     #[arg(long, env = "ZELCAGE_OAUTH2_ISSUER")]
     oauth2_issuer: Option<String>,
@@ -111,6 +171,80 @@ async fn main() -> anyhow::Result<()> {
     };
     let mcp_auth = build_mcp_auth(&cli, token.as_ref())?;
 
+    let runner_cfg = build_runner_config(&cli)?;
+    let workspace_root_display = runner_cfg.workspace_root.clone();
+    let recordings_dir_display = runner_cfg.recordings_dir.clone();
+    let agg_available = runner_cfg.agg_bin.is_some();
+
+    let db_path = cli
+        .db_path
+        .clone()
+        .unwrap_or_else(|| runner_cfg.state_root.join("gateway.db"));
+    let db = SessionDb::open(&db_path)
+        .await
+        .with_context(|| format!("open sqlite {}", db_path.display()))?;
+
+    let default_encoding = normalize_encoding_label(&cli.default_encoding)
+        .map_err(|e| anyhow::anyhow!("--default-encoding: {e}"))?
+        .to_owned();
+    let egress_config_base = build_egress_config(&cli)?;
+    let listener = tokio::net::TcpListener::bind(cli.listen)
+        .await
+        .with_context(|| format!("bind {}", cli.listen))?;
+    let local_addr = listener.local_addr()?;
+    let egress_config = GatewayEgressConfig {
+        gateway_listen_port: Some(local_addr.port()),
+        ..egress_config_base
+    };
+    let default_net_mode = egress_config.default_network_mode;
+
+    let tracker = TaskTracker::new();
+    let shutdown = CancellationToken::new();
+    let sessions = Arc::new(
+        SessionManager::new(
+            SandboxRunner::new(runner_cfg),
+            db,
+            Arc::new(Registry::default()),
+            RenderPool::default_pool(),
+            tracker.clone(),
+            shutdown.clone(),
+        )
+        .with_egress_config(egress_config)
+        .with_default_encoding(default_encoding.clone()),
+    );
+    sessions.reconcile_on_startup().await;
+
+    let app = router(&sessions, token, mcp_auth, cli.web_dir, &cli.cors_origins);
+    print_startup_banner(
+        local_addr,
+        &workspace_root_display,
+        &recordings_dir_display,
+        agg_available,
+        default_net_mode,
+        &default_encoding,
+        &cli.cors_origins,
+        generated_token.as_deref(),
+        cli.no_token,
+        cli.oauth2_issuer.is_some(),
+    );
+    info!(addr = %local_addr, "zelcage gateway listening");
+
+    let signal_token = shutdown.clone();
+    tracker.spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        signal_token.cancel();
+    });
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .await?;
+    shutdown.cancel();
+    tracker.close();
+    tracker.wait().await;
+    Ok(())
+}
+
+fn build_runner_config(cli: &Cli) -> anyhow::Result<RunnerConfig> {
     let plugin_wasm = resolve_plugin_path(cli.plugin_wasm.clone())?;
     let init_bin = resolve_init_path(cli.init_bin.clone())?;
     let mut runner_cfg = RunnerConfig::discover(plugin_wasm, init_bin)?;
@@ -139,60 +273,42 @@ async fn main() -> anyhow::Result<()> {
             runner_cfg.allowed_workspace_roots.push(canon);
         }
     }
-    let workspace_root_display = runner_cfg.workspace_root.clone();
-    apply_recording_cli_opts(&cli, &mut runner_cfg)?;
-    let recordings_dir_display = runner_cfg.recordings_dir.clone();
-    let agg_available = runner_cfg.agg_bin.is_some();
+    apply_recording_cli_opts(cli, &mut runner_cfg)?;
+    Ok(runner_cfg)
+}
 
-    let db_path = cli
-        .db_path
-        .unwrap_or_else(|| runner_cfg.state_root.join("gateway.db"));
-    let db = SessionDb::open(&db_path)
-        .await
-        .with_context(|| format!("open sqlite {}", db_path.display()))?;
-
-    let tracker = TaskTracker::new();
-    let shutdown = CancellationToken::new();
-    let sessions = Arc::new(SessionManager::new(
-        SandboxRunner::new(runner_cfg),
-        db,
-        Arc::new(Registry::default()),
-        RenderPool::default_pool(),
-        tracker.clone(),
-        shutdown.clone(),
-    ));
-    sessions.reconcile_on_startup().await;
-
-    let app = router(&sessions, token, mcp_auth, cli.web_dir, &cli.cors_origins);
-    let listener = tokio::net::TcpListener::bind(cli.listen)
-        .await
-        .with_context(|| format!("bind {}", cli.listen))?;
-    let local_addr = listener.local_addr()?;
-    print_startup_banner(
-        local_addr,
-        &workspace_root_display,
-        &recordings_dir_display,
-        agg_available,
-        &cli.cors_origins,
-        generated_token.as_deref(),
-        cli.no_token,
-        cli.oauth2_issuer.is_some(),
+fn build_egress_config(cli: &Cli) -> anyhow::Result<GatewayEgressConfig> {
+    anyhow::ensure!(
+        cli.egress_allow_loopback_ports.len() <= MAX_LOOPBACK_PORTS,
+        "at most {MAX_LOOPBACK_PORTS} loopback ports allowed"
     );
-    info!(addr = %local_addr, "zelcage gateway listening");
-
-    let signal_token = shutdown.clone();
-    tracker.spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        signal_token.cancel();
-    });
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-        .await?;
-    shutdown.cancel();
-    tracker.close();
-    tracker.wait().await;
-    Ok(())
+    anyhow::ensure!(
+        !cli.egress_allow_loopback_ports.contains(&0),
+        "--egress-allow-loopback-port cannot contain port 0"
+    );
+    anyhow::ensure!(
+        cli.egress_deny_cidrs.len() <= MAX_DENY_CIDRS,
+        "at most {MAX_DENY_CIDRS} deny CIDRs allowed"
+    );
+    let mut extra_deny_cidrs = Vec::with_capacity(cli.egress_deny_cidrs.len());
+    for raw in &cli.egress_deny_cidrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        IpCidr::parse(trimmed).map_err(|e| anyhow::anyhow!("--egress-deny-cidr: {e}"))?;
+        extra_deny_cidrs.push(trimmed.to_owned());
+    }
+    let allowed_loopback_ports = (!cli.egress_allow_loopback_ports.is_empty())
+        .then(|| cli.egress_allow_loopback_ports.clone());
+    Ok(GatewayEgressConfig {
+        default_network_mode: cli.default_network_mode.into(),
+        allow_public_internet: cli.egress_allow_public_internet,
+        allowed_loopback_ports,
+        extra_deny_cidrs,
+        gateway_listen_port: None,
+        runtime_default_egress: None,
+    })
 }
 
 fn apply_recording_cli_opts(cli: &Cli, runner_cfg: &mut RunnerConfig) -> anyhow::Result<()> {
@@ -273,6 +389,11 @@ fn resolve_plugin_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
             .canonicalize()
             .with_context(|| format!("plugin wasm {}", p.display()));
     }
+    if let Some(state_root) = default_state_root()
+        && let Some(extracted) = gateway::embedded::extract_plugin_wasm(&state_root)?
+    {
+        return Ok(extracted);
+    }
     let candidates = [
         PathBuf::from("target/wasm32-wasip1/release-wasm/zellij-bridge-plugin.wasm"),
         PathBuf::from("target/wasm32-wasip1/release/zellij-bridge-plugin.wasm"),
@@ -282,7 +403,9 @@ fn resolve_plugin_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
             return Ok(c.canonicalize()?);
         }
     }
-    anyhow::bail!("zellij-bridge-plugin.wasm not found; pass --plugin-wasm")
+    anyhow::bail!(
+        "zellij-bridge-plugin.wasm not found; pass --plugin-wasm or build with the `bundle` feature"
+    )
 }
 
 fn resolve_init_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -290,6 +413,11 @@ fn resolve_init_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
         return p
             .canonicalize()
             .with_context(|| format!("init binary {}", p.display()));
+    }
+    if let Some(state_root) = default_state_root()
+        && let Some(extracted) = gateway::embedded::extract_sandbox_init(&state_root)?
+    {
+        return Ok(extracted);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -310,7 +438,13 @@ fn resolve_init_path(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(found) = sandbox_runner::config::which("zelcage-sandbox-init") {
         return Ok(found.canonicalize()?);
     }
-    anyhow::bail!("zelcage-sandbox-init not found; pass --init-bin")
+    anyhow::bail!(
+        "zelcage-sandbox-init not found; pass --init-bin or build with the `bundle` feature"
+    )
+}
+
+fn default_state_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("zellij-gw"))
 }
 
 fn expand_cli_tilde(path: PathBuf) -> anyhow::Result<PathBuf> {
@@ -334,6 +468,8 @@ fn print_startup_banner(
     workspace_root: &std::path::Path,
     recordings_dir: &std::path::Path,
     agg_available: bool,
+    default_net_mode: NetworkMode,
+    default_encoding: &str,
     cors_origins: &[String],
     generated_token: Option<&str>,
     no_token: bool,
@@ -371,6 +507,13 @@ fn print_startup_banner(
         "agg not found (Web .cast replay still active)"
     };
     println!("║  GIF Export: {gif_status:<48}║");
+    let net_label = match default_net_mode {
+        NetworkMode::Host => "host (unrestricted)",
+        NetworkMode::RestrictedEgress => "restricted_egress (proxy + CIDR guard)",
+        NetworkMode::Disabled => "disabled (--unshare-net offline)",
+    };
+    println!("║  Network   : {net_label:<48}║");
+    println!("║  Encoding  : {default_encoding:<48}║");
     println!("║  CORS      : {:<48}║", truncate_banner(&cors_display, 48));
     if let Some(tok) = generated_token {
         println!("║  Auth      : Random Bearer Token (auto-generated)            ║");

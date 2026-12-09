@@ -11,7 +11,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any_service, get, post};
 use axum::{Json, Router, middleware};
 use protocol::tools::CreateSessionInput;
-use protocol::{GifExportRequest, RecordingSummary, SessionId};
+use protocol::{
+    GifExportRequest, RecordingSummary, SessionId, UpdateNetworkDefaultsInput,
+    UpdateSessionNetworkInput,
+};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
@@ -36,6 +39,8 @@ struct GatewayInfo {
     version: &'static str,
     auth_required: bool,
     gif_export_available: bool,
+    default_network_mode: protocol::NetworkMode,
+    default_encoding: String,
 }
 
 pub fn router(
@@ -55,10 +60,18 @@ pub fn router(
         .with_state(state.clone());
 
     let api = Router::new()
+        .route(
+            "/api/settings/network",
+            get(get_network_settings).put(put_network_settings),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/{id}",
             get(get_session).delete(delete_session),
+        )
+        .route(
+            "/api/sessions/{id}/network",
+            get(get_session_network).patch(patch_session_network),
         )
         .route("/api/recordings", get(list_recordings))
         .route(
@@ -101,6 +114,8 @@ pub fn router(
     if let Some(dir) = web_dir {
         let index = dir.join("index.html");
         app = app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+    } else if crate::embedded::has_embedded_web() {
+        app = app.fallback(crate::embedded::serve_embedded_web);
     }
     if let Some(cors) = build_cors_layer(cors_origins) {
         // Outer layer so browser `OPTIONS` preflight succeeds without `Authorization`.
@@ -114,6 +129,8 @@ async fn gateway_info(State(s): State<AppState>) -> Json<GatewayInfo> {
         version: env!("CARGO_PKG_VERSION"),
         auth_required: s.token.is_some(),
         gif_export_available: s.sessions.gif_pool.is_available(),
+        default_network_mode: s.sessions.default_network_mode(),
+        default_encoding: s.sessions.default_encoding().to_owned(),
     })
 }
 
@@ -133,6 +150,7 @@ fn build_cors_layer(cors_origins: &[String]) -> Option<CorsLayer> {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -216,6 +234,44 @@ async fn delete_session(State(s): State<AppState>, Path(raw_id): Path<String>) -
     };
     match s.sessions.close_session(&id).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn get_network_settings(State(s): State<AppState>) -> Response {
+    Json(s.sessions.network_defaults_view()).into_response()
+}
+
+async fn put_network_settings(
+    State(s): State<AppState>,
+    Json(input): Json<UpdateNetworkDefaultsInput>,
+) -> Response {
+    match s.sessions.update_network_defaults(&input) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn get_session_network(State(s): State<AppState>, Path(raw_id): Path<String>) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    match s.sessions.get_session_network(&id) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn patch_session_network(
+    State(s): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(input): Json<UpdateSessionNetworkInput>,
+) -> Response {
+    let Ok(id) = SessionId::parse(&raw_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    };
+    match s.sessions.update_session_network(&id, &input).await {
+        Ok(view) => Json(view).into_response(),
         Err(e) => map_http_err(&e),
     }
 }

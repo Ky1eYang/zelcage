@@ -13,8 +13,10 @@ use protocol::tools::{
     RunCommandInput, ScreenshotInput, SendInputInput, SnapshotInput, Theme, WaitForInput,
 };
 use protocol::{
-    GifExportRequest, PaneId, RecordingStatus, RecordingSummary, SessionId, SnapshotData, TabId,
-    Topology, ValidationError, WaitConfig, WaitMode,
+    DEFAULT_DENY_CIDRS, DEFAULT_ENCODING, EgressPolicy, GifExportRequest, IpCidr, MAX_DENY_CIDRS,
+    NetworkDefaultsView, NetworkMode, PaneId, RecordingStatus, RecordingSummary, SandboxPolicy,
+    SessionId, SessionNetworkView, SnapshotData, TabId, Topology, UpdateNetworkDefaultsInput,
+    UpdateSessionNetworkInput, ValidationError, WaitConfig, WaitMode, normalize_encoding_label,
 };
 use regex::Regex;
 use sandbox_runner::spec::resolve_workspace;
@@ -127,6 +129,7 @@ pub struct CreateSessionResult {
     pub tab_id: TabId,
     pub pane_id: PaneId,
     pub workspace: String,
+    pub network_mode: NetworkMode,
     pub topology: Topology,
 }
 
@@ -162,6 +165,31 @@ pub struct ActionResult {
     pub pane_id: Option<PaneId>,
 }
 
+/// Host-level egress defaults and ceiling policy applied when creating sessions.
+#[derive(Debug, Clone)]
+pub struct GatewayEgressConfig {
+    pub default_network_mode: NetworkMode,
+    pub allow_public_internet: bool,
+    pub allowed_loopback_ports: Option<Vec<u16>>,
+    pub extra_deny_cidrs: Vec<String>,
+    pub gateway_listen_port: Option<u16>,
+    /// Runtime-only in-memory default `restricted_egress` overrides set via `/api/settings/network`.
+    pub runtime_default_egress: Option<EgressPolicy>,
+}
+
+impl Default for GatewayEgressConfig {
+    fn default() -> Self {
+        Self {
+            default_network_mode: NetworkMode::Host,
+            allow_public_internet: true,
+            allowed_loopback_ports: None,
+            extra_deny_cidrs: Vec::new(),
+            gateway_listen_port: None,
+            runtime_default_egress: None,
+        }
+    }
+}
+
 /// Central coordinator owning the sandbox runner, registry, DB, render pool,
 /// and tracked background actor tasks.
 #[derive(Debug, Clone)]
@@ -171,6 +199,8 @@ pub struct SessionManager {
     pub registry: Arc<Registry>,
     pub render_pool: RenderPool,
     pub gif_pool: GifExportPool,
+    pub egress_config: Arc<RwLock<GatewayEgressConfig>>,
+    pub default_encoding: String,
     pub tracker: TaskTracker,
     pub shutdown: CancellationToken,
 }
@@ -191,9 +221,72 @@ impl SessionManager {
             registry,
             render_pool,
             gif_pool,
+            egress_config: Arc::new(RwLock::new(GatewayEgressConfig::default())),
+            default_encoding: DEFAULT_ENCODING.to_owned(),
             tracker,
             shutdown,
         }
+    }
+
+    #[must_use]
+    pub fn with_egress_config(self, cfg: GatewayEgressConfig) -> Self {
+        if let Ok(mut guard) = self.egress_config.write() {
+            *guard = cfg;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_default_encoding(mut self, encoding: String) -> Self {
+        self.default_encoding = encoding;
+        self
+    }
+
+    fn egress_config_snapshot(&self) -> GatewayEgressConfig {
+        self.egress_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn default_network_mode(&self) -> NetworkMode {
+        self.egress_config_snapshot().default_network_mode
+    }
+
+    pub fn default_encoding(&self) -> &str {
+        &self.default_encoding
+    }
+
+    /// Returns the active runtime (in-memory) gateway network defaults and immutable guardrails.
+    pub fn network_defaults_view(&self) -> NetworkDefaultsView {
+        let cfg = self.egress_config_snapshot();
+        let egress_policy = effective_defaults_egress(&cfg);
+        NetworkDefaultsView {
+            default_network_mode: cfg.default_network_mode,
+            egress_policy,
+            builtin_deny_cidrs: DEFAULT_DENY_CIDRS.iter().map(|s| (*s).to_owned()).collect(),
+            host_protected_ips: sandbox_runner::egress::discover_host_protected_cidrs(),
+            protected_gateway_port: cfg.gateway_listen_port,
+        }
+    }
+
+    /// Updates in-memory default network policy for subsequent new sessions (never persisted to SQLite).
+    pub fn update_network_defaults(
+        &self,
+        input: &UpdateNetworkDefaultsInput,
+    ) -> Result<NetworkDefaultsView, GatewayError> {
+        input.validate()?;
+        let cfg = self.egress_config_snapshot();
+        let normalized = normalize_egress_policy_against_ceiling(&input.egress_policy, &cfg)?;
+        {
+            let mut guard = self
+                .egress_config
+                .write()
+                .map_err(|_| GatewayError::Internal("egress config lock poisoned".into()))?;
+            guard.default_network_mode = input.default_network_mode;
+            guard.runtime_default_egress = Some(normalized);
+        }
+        Ok(self.network_defaults_view())
     }
 
     /// Startup reconciliation: marks stale DB rows closed and removes leftover
@@ -236,13 +329,43 @@ impl SessionManager {
             .ok_or_else(|| GatewayError::Internal("session runtime missing".into()))
     }
 
-    #[allow(clippy::too_many_lines)]
     #[tracing::instrument(skip_all)]
     pub async fn create_session(
         &self,
         input: CreateSessionInput,
     ) -> Result<CreateSessionResult, GatewayError> {
+        self.create_session_with_policy_mode(input, false).await
+    }
+
+    /// Creates a sandbox session for external MCP callers, enforcing the active
+    /// runtime network ceiling (`default_network_mode`, `allow_public_internet`, and `deny_cidrs`).
+    #[tracing::instrument(skip_all)]
+    pub async fn create_session_mcp(
+        &self,
+        input: CreateSessionInput,
+    ) -> Result<CreateSessionResult, GatewayError> {
+        self.create_session_with_policy_mode(input, true).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_session_with_policy_mode(
+        &self,
+        input: CreateSessionInput,
+        enforce_runtime_ceiling: bool,
+    ) -> Result<CreateSessionResult, GatewayError> {
         input.validate()?;
+        let egress_cfg = self.egress_config_snapshot();
+        let effective_policy = if enforce_runtime_ceiling {
+            resolve_mcp_session_policy(&input.sandbox_policy, &egress_cfg)?
+        } else {
+            resolve_session_policy(&input.sandbox_policy, &egress_cfg)?
+        };
+        let network_mode = effective_policy.effective_network_mode();
+        let initial_egress_policy = effective_policy.egress_policy.clone();
+        let encoding = match input.encoding.as_deref() {
+            Some(raw) => normalize_encoding_label(raw)?.to_owned(),
+            None => self.default_encoding.clone(),
+        };
         let session_id = SessionId::parse(&uuid::Uuid::now_v7().simple().to_string())
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
         let workspace_path = self.resolve_create_workspace(&input, &session_id).await?;
@@ -267,11 +390,12 @@ impl SessionManager {
         let spec = SandboxSpec {
             session_id: session_id.clone(),
             workspace: workspace_path,
-            policy: input.sandbox_policy,
+            policy: effective_policy,
             size: TermSize {
                 cols: input.initial_cols,
                 rows: input.initial_rows,
             },
+            encoding,
         };
         let mut handle = match self
             .runner
@@ -316,6 +440,7 @@ impl SessionManager {
 
         let (state_tx, state_rx) = watch::channel(SessionState::Running);
         let (stats_tx, stats_rx) = watch::channel(handle.stats().await.ok());
+        let (egress_tx, egress_rx) = watch::channel(initial_egress_policy);
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAP);
 
         let entry = SessionEntry {
@@ -324,6 +449,7 @@ impl SessionManager {
             workspace: workspace_str.clone(),
             initial_cols: input.initial_cols,
             initial_rows: input.initial_rows,
+            network_mode,
             created_at_ms: u64::try_from(created_ms).unwrap_or(0),
             state: RwLock::new(SessionState::Running),
             runtime: Some(Arc::new(SessionRuntime {
@@ -331,6 +457,7 @@ impl SessionManager {
                 anchor,
                 state_rx,
                 stats_rx,
+                egress_rx,
                 wait_permits: SessionEntry::new_wait_semaphore(),
                 cmd_tx,
             })),
@@ -346,6 +473,7 @@ impl SessionManager {
             cmd_rx,
             state_tx,
             stats_tx,
+            egress_tx,
             db: self.db.clone(),
             registry: Arc::clone(&self.registry),
             shutdown: self.shutdown.clone(),
@@ -360,12 +488,13 @@ impl SessionManager {
                 GatewayError::Internal("session started with no terminal pane".into())
             })?;
 
-        info!(%session_id, %tab_id, %pane_id, workspace = %workspace_str, "session created");
+        info!(%session_id, %tab_id, %pane_id, ?network_mode, workspace = %workspace_str, "session created");
         Ok(CreateSessionResult {
             session_id,
             tab_id,
             pane_id,
             workspace: workspace_str,
+            network_mode,
             topology,
         })
     }
@@ -933,6 +1062,72 @@ impl SessionManager {
         }
         summary
     }
+
+    /// Returns a session's network mode, editability, and current policy (for `restricted_egress`).
+    pub fn get_session_network(&self, id: &SessionId) -> Result<SessionNetworkView, GatewayError> {
+        let entry = self.lookup(id)?;
+        let cfg = self.egress_config_snapshot();
+        let mutable = matches!(entry.network_mode, NetworkMode::RestrictedEgress)
+            && entry.current_state() != SessionState::Closing;
+        let egress_policy = entry
+            .current_egress_policy()
+            .filter(|_| matches!(entry.network_mode, NetworkMode::RestrictedEgress))
+            .map(strip_builtin_deny_cidrs);
+        Ok(SessionNetworkView {
+            session_id: id.clone(),
+            network_mode: entry.network_mode,
+            mutable,
+            egress_policy,
+            builtin_deny_cidrs: DEFAULT_DENY_CIDRS.iter().map(|s| (*s).to_owned()).collect(),
+            host_protected_ips: sandbox_runner::egress::discover_host_protected_cidrs(),
+            protected_gateway_port: cfg.gateway_listen_port,
+        })
+    }
+
+    /// Hot-updates `EgressPolicy` on an existing `restricted_egress` session for subsequent new connections.
+    pub async fn update_session_network(
+        &self,
+        id: &SessionId,
+        input: &UpdateSessionNetworkInput,
+    ) -> Result<SessionNetworkView, GatewayError> {
+        input.validate()?;
+        let entry = self.lookup(id)?;
+        if entry.current_state() == SessionState::Closing {
+            return Err(GatewayError::Closing);
+        }
+        if entry.network_mode != NetworkMode::RestrictedEgress {
+            return Err(GatewayError::Conflict(
+                "network policy hot-update is only supported for restricted_egress sessions; network_mode cannot be changed after session creation"
+                    .into(),
+            ));
+        }
+        let rt = entry
+            .runtime
+            .clone()
+            .ok_or_else(|| GatewayError::Internal("session runtime missing".into()))?;
+        let cfg = self.egress_config_snapshot();
+        let normalized = normalize_egress_policy_against_ceiling(&input.egress_policy, &cfg)?;
+        let full_policy = compile_full_egress_policy(&normalized, &cfg)?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            rt.cmd_tx.send(SessionCmd::UpdateEgress {
+                policy: full_policy,
+                reply: reply_tx,
+            }),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout)?
+        .map_err(|_| GatewayError::Closing)?;
+
+        match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+            Ok(Ok(Ok(()))) => self.get_session_network(id),
+            Ok(Ok(Err(msg))) => Err(GatewayError::BadRequest(msg)),
+            Ok(Err(_)) => Err(GatewayError::Closing),
+            Err(_) => Err(GatewayError::Timeout),
+        }
+    }
 }
 
 struct ActorCtx {
@@ -941,6 +1136,7 @@ struct ActorCtx {
     cmd_rx: mpsc::Receiver<SessionCmd>,
     state_tx: watch::Sender<SessionState>,
     stats_tx: watch::Sender<Option<CgroupStats>>,
+    egress_tx: watch::Sender<Option<EgressPolicy>>,
     db: SessionDb,
     registry: Arc<Registry>,
     shutdown: CancellationToken,
@@ -964,6 +1160,13 @@ async fn run_session_actor(mut ctx: ActorCtx) {
                     Some(SessionCmd::Close(reply)) => {
                         close_reply = Some(reply);
                         break;
+                    }
+                    Some(SessionCmd::UpdateEgress { policy, reply }) => {
+                        let res = ctx.handle.update_egress_policy(&policy).map_err(|e| e.to_string());
+                        if res.is_ok() {
+                            ctx.egress_tx.send_replace(Some(policy));
+                        }
+                        let _ = reply.send(res);
                     }
                     None => break,
                 }
@@ -1264,6 +1467,243 @@ fn default_session_workspace_rel(name: Option<&str>, session_id: &SessionId) -> 
     }
 }
 
+fn strip_builtin_deny_cidrs(mut policy: EgressPolicy) -> EgressPolicy {
+    policy
+        .deny_cidrs
+        .retain(|c| !DEFAULT_DENY_CIDRS.contains(&c.as_str()));
+    policy
+}
+
+fn effective_defaults_egress(cfg: &GatewayEgressConfig) -> EgressPolicy {
+    if let Some(rt) = &cfg.runtime_default_egress {
+        let mut custom = cfg.extra_deny_cidrs.clone();
+        for cidr in &rt.deny_cidrs {
+            if !DEFAULT_DENY_CIDRS.contains(&cidr.as_str()) && !custom.contains(cidr) {
+                custom.push(cidr.clone());
+            }
+        }
+        return EgressPolicy {
+            allow_public_internet: cfg.allow_public_internet && rt.allow_public_internet,
+            allow_loopback_ports: rt.allow_loopback_ports.clone(),
+            deny_cidrs: custom,
+        };
+    }
+    EgressPolicy {
+        allow_public_internet: cfg.allow_public_internet,
+        allow_loopback_ports: cfg.allowed_loopback_ports.clone().unwrap_or_default(),
+        deny_cidrs: cfg.extra_deny_cidrs.clone(),
+    }
+}
+
+fn normalize_egress_policy_against_ceiling(
+    req: &EgressPolicy,
+    cfg: &GatewayEgressConfig,
+) -> Result<EgressPolicy, GatewayError> {
+    req.validate()?;
+    if req.allow_public_internet && !cfg.allow_public_internet {
+        return Err(GatewayError::BadRequest(
+            "public internet egress is disabled by gateway CLI policy ceiling".into(),
+        ));
+    }
+    let mut ports = Vec::with_capacity(req.allow_loopback_ports.len());
+    for &port in &req.allow_loopback_ports {
+        if let Some(gw_port) = cfg.gateway_listen_port
+            && port == gw_port
+        {
+            return Err(GatewayError::BadRequest(
+                "gateway listen port cannot be exposed to sandbox loopback allowlist".into(),
+            ));
+        }
+        if let Some(ceiling) = &cfg.allowed_loopback_ports
+            && !ceiling.contains(&port)
+        {
+            return Err(GatewayError::BadRequest(format!(
+                "loopback port {port} is outside gateway allowed loopback port ceiling"
+            )));
+        }
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+
+    let mut custom_cidrs = Vec::new();
+    for raw in cfg.extra_deny_cidrs.iter().chain(req.deny_cidrs.iter()) {
+        IpCidr::parse(raw)?;
+        if !DEFAULT_DENY_CIDRS.contains(&raw.as_str()) && !custom_cidrs.contains(raw) {
+            if DEFAULT_DENY_CIDRS.len() + custom_cidrs.len() >= MAX_DENY_CIDRS {
+                return Err(GatewayError::BadRequest(format!(
+                    "combined deny_cidrs exceeds limit of {MAX_DENY_CIDRS}"
+                )));
+            }
+            custom_cidrs.push(raw.clone());
+        }
+    }
+
+    Ok(EgressPolicy {
+        allow_public_internet: req.allow_public_internet,
+        allow_loopback_ports: ports,
+        deny_cidrs: custom_cidrs,
+    })
+}
+
+fn compile_full_egress_policy(
+    normalized: &EgressPolicy,
+    cfg: &GatewayEgressConfig,
+) -> Result<EgressPolicy, GatewayError> {
+    let mut deny_cidrs = Vec::with_capacity(DEFAULT_DENY_CIDRS.len() + normalized.deny_cidrs.len());
+    for raw in DEFAULT_DENY_CIDRS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(cfg.extra_deny_cidrs.iter().cloned())
+        .chain(normalized.deny_cidrs.iter().cloned())
+    {
+        IpCidr::parse(&raw)?;
+        if !deny_cidrs.contains(&raw) {
+            if deny_cidrs.len() >= MAX_DENY_CIDRS {
+                return Err(GatewayError::BadRequest(format!(
+                    "combined deny_cidrs exceeds limit of {MAX_DENY_CIDRS}"
+                )));
+            }
+            deny_cidrs.push(raw);
+        }
+    }
+    let egress = EgressPolicy {
+        allow_public_internet: cfg.allow_public_internet && normalized.allow_public_internet,
+        allow_loopback_ports: normalized.allow_loopback_ports.clone(),
+        deny_cidrs,
+    };
+    egress.validate()?;
+    Ok(egress)
+}
+
+const fn network_mode_rank(mode: NetworkMode) -> u8 {
+    match mode {
+        NetworkMode::Disabled => 0,
+        NetworkMode::RestrictedEgress => 1,
+        NetworkMode::Host => 2,
+    }
+}
+
+const fn network_mode_str(mode: NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Disabled => "disabled",
+        NetworkMode::RestrictedEgress => "restricted_egress",
+        NetworkMode::Host => "host",
+    }
+}
+
+/// Resolves and tightens a requested [`SandboxPolicy`] against [`GatewayEgressConfig`].
+pub fn resolve_session_policy(
+    requested: &SandboxPolicy,
+    cfg: &GatewayEgressConfig,
+) -> Result<SandboxPolicy, GatewayError> {
+    resolve_session_policy_inner(requested, cfg, false)
+}
+
+/// Resolves a [`SandboxPolicy`] for external MCP callers, rejecting modes or egress
+/// options that are more permissive than the active runtime default policy.
+pub fn resolve_mcp_session_policy(
+    requested: &SandboxPolicy,
+    cfg: &GatewayEgressConfig,
+) -> Result<SandboxPolicy, GatewayError> {
+    resolve_session_policy_inner(requested, cfg, true)
+}
+
+fn resolve_session_policy_inner(
+    requested: &SandboxPolicy,
+    cfg: &GatewayEgressConfig,
+    enforce_runtime_ceiling: bool,
+) -> Result<SandboxPolicy, GatewayError> {
+    requested.validate()?;
+    let mode = requested
+        .network_mode
+        .unwrap_or(if requested.network_enabled {
+            cfg.default_network_mode
+        } else {
+            NetworkMode::Disabled
+        });
+    if enforce_runtime_ceiling
+        && network_mode_rank(mode) > network_mode_rank(cfg.default_network_mode)
+    {
+        return Err(GatewayError::BadRequest(format!(
+            "network_mode `{}` is disallowed while gateway runtime policy is `{}`",
+            network_mode_str(mode),
+            network_mode_str(cfg.default_network_mode)
+        )));
+    }
+    let mut resolved = requested.clone();
+    resolved.network_mode = Some(mode);
+    if !matches!(mode, NetworkMode::RestrictedEgress) {
+        resolved.network_enabled = matches!(mode, NetworkMode::Host);
+        resolved.egress_policy = None;
+        return Ok(resolved);
+    }
+
+    let defaults_fallback = effective_defaults_egress(cfg);
+    let req_egress = requested
+        .egress_policy
+        .as_ref()
+        .unwrap_or(&defaults_fallback);
+    if enforce_runtime_ceiling
+        && !defaults_fallback.allow_public_internet
+        && req_egress.allow_public_internet
+    {
+        return Err(GatewayError::BadRequest(
+            "public internet egress is disabled by gateway runtime network policy".into(),
+        ));
+    }
+    let allow_public_internet = cfg.allow_public_internet && req_egress.allow_public_internet;
+
+    let allow_loopback_ports = if let Some(ceiling) = &cfg.allowed_loopback_ports {
+        for &port in &req_egress.allow_loopback_ports {
+            if !ceiling.contains(&port) {
+                return Err(GatewayError::BadRequest(format!(
+                    "loopback port {port} is outside gateway allowed loopback port ceiling"
+                )));
+            }
+        }
+        req_egress.allow_loopback_ports.clone()
+    } else {
+        if let Some(gw_port) = cfg.gateway_listen_port
+            && req_egress.allow_loopback_ports.contains(&gw_port)
+        {
+            return Err(GatewayError::BadRequest(
+                "gateway listen port cannot be exposed to sandbox loopback allowlist".into(),
+            ));
+        }
+        req_egress.allow_loopback_ports.clone()
+    };
+
+    let mut deny_cidrs: Vec<String> = Vec::new();
+    for raw in DEFAULT_DENY_CIDRS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(cfg.extra_deny_cidrs.iter().cloned())
+        .chain(defaults_fallback.deny_cidrs.iter().cloned())
+        .chain(req_egress.deny_cidrs.iter().cloned())
+    {
+        IpCidr::parse(&raw)?;
+        if !deny_cidrs.contains(&raw) {
+            if deny_cidrs.len() >= MAX_DENY_CIDRS {
+                return Err(GatewayError::BadRequest(format!(
+                    "combined deny_cidrs exceeds limit of {MAX_DENY_CIDRS}"
+                )));
+            }
+            deny_cidrs.push(raw);
+        }
+    }
+
+    let egress = EgressPolicy {
+        allow_public_internet,
+        allow_loopback_ports,
+        deny_cidrs,
+    };
+    egress.validate()?;
+    resolved.network_enabled = true;
+    resolved.egress_policy = Some(egress);
+    Ok(resolved)
+}
+
 fn unix_ms() -> i64 {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1309,5 +1749,193 @@ mod tests {
     #[test]
     fn crlf_normalization() {
         assert_eq!(normalize_crlf("a\nb\r\nc"), b"a\r\nb\r\nc");
+    }
+
+    #[test]
+    fn resolves_session_egress_policy_inheritance_and_ceilings() {
+        let cfg = GatewayEgressConfig {
+            default_network_mode: NetworkMode::RestrictedEgress,
+            allow_public_internet: false,
+            allowed_loopback_ports: Some(vec![3000, 8080]),
+            extra_deny_cidrs: vec!["203.0.113.0/24".into()],
+            gateway_listen_port: Some(7681),
+            runtime_default_egress: None,
+        };
+
+        // Omitted network_mode inherits gateway default RestrictedEgress and ceiling ports.
+        let inherited = resolve_session_policy(&SandboxPolicy::default(), &cfg).unwrap();
+        assert_eq!(inherited.network_mode, Some(NetworkMode::RestrictedEgress));
+        let ep = inherited.egress_policy.unwrap();
+        assert!(!ep.allow_public_internet);
+        assert_eq!(ep.allow_loopback_ports, vec![3000, 8080]);
+        assert!(ep.deny_cidrs.contains(&"203.0.113.0/24".into()));
+        assert!(ep.deny_cidrs.contains(&"192.168.0.0/16".into()));
+
+        // Legacy network_enabled = false still maps to Disabled.
+        let legacy_off = resolve_session_policy(
+            &SandboxPolicy {
+                network_enabled: false,
+                ..SandboxPolicy::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(legacy_off.network_mode, Some(NetworkMode::Disabled));
+        assert!(legacy_off.egress_policy.is_none());
+
+        // Requesting a loopback port outside gateway ceiling fails.
+        let out_of_ceiling = SandboxPolicy {
+            network_mode: Some(NetworkMode::RestrictedEgress),
+            egress_policy: Some(EgressPolicy {
+                allow_loopback_ports: vec![9999],
+                ..EgressPolicy::default()
+            }),
+            ..SandboxPolicy::default()
+        };
+        assert!(resolve_session_policy(&out_of_ceiling, &cfg).is_err());
+
+        // Requesting gateway listen port is rejected when no explicit ceiling overrides it.
+        let unceilinged = GatewayEgressConfig {
+            gateway_listen_port: Some(7681),
+            ..GatewayEgressConfig::default()
+        };
+        let gw_port_req = SandboxPolicy {
+            network_mode: Some(NetworkMode::RestrictedEgress),
+            egress_policy: Some(EgressPolicy {
+                allow_loopback_ports: vec![7681],
+                ..EgressPolicy::default()
+            }),
+            ..SandboxPolicy::default()
+        };
+        assert!(resolve_session_policy(&gw_port_req, &unceilinged).is_err());
+    }
+
+    #[test]
+    fn runtime_defaults_override_inheriting_sessions_without_creating_lockout_ceiling() {
+        let mut cfg = GatewayEgressConfig {
+            gateway_listen_port: Some(7681),
+            ..GatewayEgressConfig::default()
+        };
+        cfg.default_network_mode = NetworkMode::RestrictedEgress;
+        cfg.runtime_default_egress = Some(
+            normalize_egress_policy_against_ceiling(
+                &EgressPolicy {
+                    allow_public_internet: false,
+                    allow_loopback_ports: vec![3000],
+                    deny_cidrs: vec!["203.0.113.0/24".into()],
+                },
+                &cfg,
+            )
+            .unwrap(),
+        );
+
+        let inherited = resolve_session_policy(&SandboxPolicy::default(), &cfg).unwrap();
+        assert_eq!(inherited.network_mode, Some(NetworkMode::RestrictedEgress));
+        let ep = inherited.egress_policy.unwrap();
+        assert!(!ep.allow_public_internet);
+        assert_eq!(ep.allow_loopback_ports, vec![3000]);
+        assert!(ep.deny_cidrs.contains(&"203.0.113.0/24".into()));
+
+        // Explicit session override is NOT blocked by runtime default loopback/public choices
+        // (unless CLI imposed a ceiling), while gateway port remains protected.
+        let explicit = resolve_session_policy(
+            &SandboxPolicy {
+                network_mode: Some(NetworkMode::RestrictedEgress),
+                egress_policy: Some(EgressPolicy {
+                    allow_public_internet: true,
+                    allow_loopback_ports: vec![8080],
+                    deny_cidrs: Vec::new(),
+                }),
+                ..SandboxPolicy::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        let explicit_ep = explicit.egress_policy.unwrap();
+        assert!(explicit_ep.allow_public_internet);
+        assert_eq!(explicit_ep.allow_loopback_ports, vec![8080]);
+
+        let gw_bad = EgressPolicy {
+            allow_public_internet: true,
+            allow_loopback_ports: vec![7681],
+            deny_cidrs: Vec::new(),
+        };
+        assert!(normalize_egress_policy_against_ceiling(&gw_bad, &cfg).is_err());
+    }
+
+    #[test]
+    fn mcp_policy_enforces_runtime_network_ceiling_and_merges_deny_cidrs() {
+        let mut cfg = GatewayEgressConfig {
+            gateway_listen_port: Some(7681),
+            ..GatewayEgressConfig::default()
+        };
+        cfg.default_network_mode = NetworkMode::RestrictedEgress;
+        cfg.runtime_default_egress = Some(
+            normalize_egress_policy_against_ceiling(
+                &EgressPolicy {
+                    allow_public_internet: false,
+                    allow_loopback_ports: vec![3000],
+                    deny_cidrs: vec!["203.0.113.0/24".into()],
+                },
+                &cfg,
+            )
+            .unwrap(),
+        );
+
+        // Omitted network_mode inherits RestrictedEgress + runtime egress defaults.
+        let inherited = resolve_mcp_session_policy(&SandboxPolicy::default(), &cfg).unwrap();
+        assert_eq!(inherited.network_mode, Some(NetworkMode::RestrictedEgress));
+        let inherited_ep = inherited.egress_policy.unwrap();
+        assert!(!inherited_ep.allow_public_internet);
+        assert_eq!(inherited_ep.allow_loopback_ports, vec![3000]);
+        assert!(inherited_ep.deny_cidrs.contains(&"203.0.113.0/24".into()));
+
+        // MCP requesting Host while runtime policy is RestrictedEgress is rejected.
+        let host_attempt = SandboxPolicy {
+            network_mode: Some(NetworkMode::Host),
+            ..SandboxPolicy::default()
+        };
+        assert!(resolve_mcp_session_policy(&host_attempt, &cfg).is_err());
+
+        // MCP requesting Disabled (stricter) is allowed.
+        let disabled = resolve_mcp_session_policy(
+            &SandboxPolicy {
+                network_mode: Some(NetworkMode::Disabled),
+                ..SandboxPolicy::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(disabled.network_mode, Some(NetworkMode::Disabled));
+
+        // Partial egress_policy retains runtime deny_cidrs and cannot bypass runtime allow_public_internet=false.
+        let partial_bypass = SandboxPolicy {
+            network_mode: Some(NetworkMode::RestrictedEgress),
+            egress_policy: Some(EgressPolicy {
+                allow_public_internet: true,
+                allow_loopback_ports: Vec::new(),
+                deny_cidrs: Vec::new(),
+            }),
+            ..SandboxPolicy::default()
+        };
+        assert!(resolve_mcp_session_policy(&partial_bypass, &cfg).is_err());
+
+        let partial_ok = resolve_mcp_session_policy(
+            &SandboxPolicy {
+                network_mode: Some(NetworkMode::RestrictedEgress),
+                egress_policy: Some(EgressPolicy {
+                    allow_public_internet: false,
+                    allow_loopback_ports: vec![8080],
+                    deny_cidrs: vec!["198.51.100.0/24".into()],
+                }),
+                ..SandboxPolicy::default()
+            },
+            &cfg,
+        )
+        .unwrap()
+        .egress_policy
+        .unwrap();
+        assert!(partial_ok.deny_cidrs.contains(&"203.0.113.0/24".into()));
+        assert!(partial_ok.deny_cidrs.contains(&"198.51.100.0/24".into()));
     }
 }

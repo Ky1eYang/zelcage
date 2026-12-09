@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/Ky1eYang/zelcage/security/advisories/new
+    about: Privately report security vulnerabilities (sandbox escapes, egress bypasses, auth flaws).
+  - name: Roadmap & Architecture
+    url: https://github.com/Ky1eYang/zelcage/blob/HEAD/docs/ROADMAP.md
+    about: Check shipped milestones and planned directions before opening a feature request.

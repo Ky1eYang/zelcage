@@ -1472,37 +1472,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gateway"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.23.1",
- "clap",
- "futures-util",
- "image-webp",
- "jsonwebtoken",
- "png",
- "protocol",
- "regex",
- "reqwest",
- "rmcp",
- "sandbox-runner",
- "serde",
- "serde_json",
- "sqlx",
- "term-render",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3120,16 +3089,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "protocol"
-version = "0.1.5"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3710,25 +3669,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "sandbox-runner"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "clap",
- "landlock",
- "portable-pty",
- "protocol",
- "rustix",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -4575,18 +4515,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "term-render"
-version = "0.1.5"
-dependencies = [
- "cosmic-text",
- "image-webp",
- "png",
- "thiserror 2.0.21",
- "tiny-skia",
- "vt100",
 ]
 
 [[package]]
@@ -5734,12 +5662,86 @@ dependencies = [
 ]
 
 [[package]]
-name = "zellij-bridge-plugin"
-version = "0.1.5"
+name = "zelcage-gateway"
+version = "0.2.2"
 dependencies = [
- "protocol",
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "futures-util",
+ "image-webp",
+ "jsonwebtoken",
+ "png",
+ "regex",
+ "reqwest",
+ "rmcp",
  "serde",
  "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zelcage-protocol",
+ "zelcage-sandbox-runner",
+ "zelcage-term-render",
+]
+
+[[package]]
+name = "zelcage-protocol"
+version = "0.2.2"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "zelcage-sandbox-runner"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "encoding_rs",
+ "landlock",
+ "portable-pty",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zelcage-protocol",
+]
+
+[[package]]
+name = "zelcage-term-render"
+version = "0.2.2"
+dependencies = [
+ "cosmic-text",
+ "image-webp",
+ "png",
+ "thiserror 2.0.21",
+ "tiny-skia",
+ "vt100",
+]
+
+[[package]]
+name = "zelcage-zellij-bridge-plugin"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zelcage-protocol",
  "zellij-tile",
 ]
 

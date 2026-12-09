@@ -10,6 +10,8 @@ pub const SANDBOX_HOME: &str = "/home/zelcage";
 pub const SANDBOX_OPT: &str = "/opt/zelcage";
 pub const SANDBOX_ZELLIJ: &str = "/opt/zelcage/bin/zellij";
 pub const SANDBOX_INIT: &str = "/opt/zelcage/bin/zelcage-sandbox-init";
+pub const SANDBOX_ZC_ENC: &str = "/opt/zelcage/bin/zc-enc";
+pub const SANDBOX_ZC_SHELL: &str = "/opt/zelcage/bin/zc-shell";
 pub const SANDBOX_PLUGIN: &str = "/opt/zelcage/plugins/zellij-bridge-plugin.wasm";
 /// Plugin URL as seen by the in-sandbox zellij server.
 pub const SANDBOX_PLUGIN_URL: &str = "file:/opt/zelcage/plugins/zellij-bridge-plugin.wasm";
@@ -28,14 +30,17 @@ pub struct SessionPaths {
     pub socket_dir: PathBuf,
     /// Host directory bind-mounted as [`SANDBOX_HOME`].
     pub home_dir: PathBuf,
+    /// Host directory holding sanitized `/etc` files (not directly exposed as a writable dir).
+    pub net_dir: PathBuf,
 }
 
 impl SessionPaths {
-    /// `<state_root>/sockets/<id>` and `<state_root>/homes/<id>`.
+    /// `<state_root>/sockets/<id>`, `<state_root>/homes/<id>`, and `<state_root>/net/<id>`.
     pub fn new(state_root: &Path, id: &SessionId) -> Self {
         Self {
             socket_dir: state_root.join("sockets").join(id.as_str()),
             home_dir: state_root.join("homes").join(id.as_str()),
+            net_dir: state_root.join("net").join(id.as_str()),
         }
     }
 
@@ -60,6 +65,15 @@ impl SessionPaths {
     pub fn cmd_socket(&self) -> PathBuf {
         self.socket_dir.join("cmd.sock")
     }
+    pub fn egress_socket(&self) -> PathBuf {
+        self.socket_dir.join("egress.sock")
+    }
+    pub fn host_etc_hosts(&self) -> PathBuf {
+        self.net_dir.join("hosts")
+    }
+    pub fn host_etc_resolv_conf(&self) -> PathBuf {
+        self.net_dir.join("resolv.conf")
+    }
 
     pub fn sandbox_config_file() -> PathBuf {
         Path::new(SANDBOX_HOME).join(CONFIG_REL)
@@ -80,6 +94,14 @@ mod tests {
         assert_eq!(
             p.socket_dir,
             Path::new("/run/user/1000/zellij-gw/sockets/0193a1b2c3d47e8f9a0b1c2d3e4f5a6b")
+        );
+        assert_eq!(
+            p.host_etc_hosts(),
+            Path::new("/run/user/1000/zellij-gw/net/0193a1b2c3d47e8f9a0b1c2d3e4f5a6b/hosts")
+        );
+        assert_eq!(
+            p.host_etc_resolv_conf(),
+            Path::new("/run/user/1000/zellij-gw/net/0193a1b2c3d47e8f9a0b1c2d3e4f5a6b/resolv.conf")
         );
         assert!(
             p.host_permissions_file()

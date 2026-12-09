@@ -1,15 +1,30 @@
 [package]
-name = "gateway"
-description = "zelcage control plane: HTTP/WS, MCP (Streamable HTTP), auth, registry, PTY bridge, wait engine"
+name = "zelcage-gateway"
+description = "zelcage control plane: HTTP/WS, MCP (Streamable HTTP), auth, registry, PTY bridge, and wait engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "gateway"
+path = "src/lib.rs"
 
 [[bin]]
 name = "zelcage-gateway"
 path = "src/main.rs"
+
+[features]
+default = ["bundle"]
+# Build and embed zellij-bridge-plugin.wasm, zelcage-sandbox-init, and web/dist into a single binary.
+bundle = []
 
 [dependencies]
 protocol = { workspace = true, features = ["schema"] }

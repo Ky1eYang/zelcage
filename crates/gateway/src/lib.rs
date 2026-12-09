@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod db;
+pub mod embedded;
 pub mod keys;
 pub mod mcp;
 pub mod prompts;

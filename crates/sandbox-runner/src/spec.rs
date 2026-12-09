@@ -7,7 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use protocol::{SandboxPolicy, SessionId};
 
 use crate::config::RunnerConfig;
-use crate::paths::{SANDBOX_HOME, SANDBOX_INIT, SANDBOX_PLUGIN, SANDBOX_ZELLIJ, SessionPaths};
+use crate::paths::{
+    SANDBOX_HOME, SANDBOX_INIT, SANDBOX_PLUGIN, SANDBOX_ZC_ENC, SANDBOX_ZC_SHELL, SANDBOX_ZELLIJ,
+    SessionPaths,
+};
 use crate::{Result, SandboxError};
 
 /// Minimal `/etc` entries exposed read-only (missing ones are skipped).
@@ -45,6 +48,8 @@ pub struct SandboxSpec {
     pub policy: SandboxPolicy,
     /// Initial viewport, enforced by the anchor client's PTY size.
     pub size: crate::anchor::TermSize,
+    /// Canonical default terminal character encoding for panes in this session (e.g. `"utf-8"` or `"gbk"`).
+    pub encoding: String,
 }
 
 impl SandboxSpec {
@@ -362,7 +367,8 @@ pub fn build_argv(
     if cfg.die_with_parent {
         push(&mut a, ["--die-with-parent"]);
     }
-    if !p.network_enabled {
+    let net_mode = p.effective_network_mode();
+    if !matches!(net_mode, protocol::NetworkMode::Host) {
         push(&mut a, ["--unshare-net"]);
     }
     bind(&mut a, "--ro-bind", Path::new("/usr"), Path::new("/usr"));
@@ -372,8 +378,26 @@ pub fn build_argv(
             None => bind(&mut a, "--ro-bind-try", dir, dir),
         }
     }
+    let isolate_etc = !matches!(net_mode, protocol::NetworkMode::Host);
     for e in ETC_ALLOWLIST {
+        if isolate_etc && matches!(*e, "/etc/hosts" | "/etc/resolv.conf") {
+            continue;
+        }
         bind(&mut a, "--ro-bind-try", Path::new(e), Path::new(e));
+    }
+    if isolate_etc {
+        bind(
+            &mut a,
+            "--ro-bind",
+            &paths.host_etc_hosts(),
+            Path::new("/etc/hosts"),
+        );
+        bind(
+            &mut a,
+            "--ro-bind",
+            &paths.host_etc_resolv_conf(),
+            Path::new("/etc/resolv.conf"),
+        );
     }
     push(
         &mut a,
@@ -392,6 +416,17 @@ pub fn build_argv(
         Path::new(SANDBOX_ZELLIJ),
     );
     bind(&mut a, "--ro-bind", &cfg.init_bin, Path::new(SANDBOX_INIT));
+    push(
+        &mut a,
+        [
+            "--symlink",
+            "zelcage-sandbox-init",
+            SANDBOX_ZC_ENC,
+            "--symlink",
+            "zelcage-sandbox-init",
+            SANDBOX_ZC_SHELL,
+        ],
+    );
     bind(
         &mut a,
         "--ro-bind",
@@ -402,10 +437,12 @@ pub fn build_argv(
     // Environment: start clean, expose only what the session needs.
     push(&mut a, ["--clearenv"]);
     let socket = paths.socket_dir.as_os_str().to_owned();
-    let env: [(&str, OsString); 8] = [
+    let env: [(&str, OsString); 10] = [
         ("HOME", SANDBOX_HOME.into()),
         ("USER", "zelcage".into()),
         ("SHELL", cfg.shell.as_os_str().to_owned()),
+        ("ZELCAGE_REAL_SHELL", cfg.shell.as_os_str().to_owned()),
+        ("ZELCAGE_ENCODING", OsString::from(&spec.encoding)),
         (
             "PATH",
             "/usr/local/bin:/usr/bin:/bin:/opt/zelcage/bin".into(),
@@ -441,6 +478,15 @@ pub fn build_argv(
             SessionPaths::sandbox_layout_file().into(),
         ],
     );
+    if matches!(net_mode, protocol::NetworkMode::RestrictedEgress) {
+        push(
+            &mut a,
+            [
+                OsString::from("--egress-socket"),
+                paths.egress_socket().into(),
+            ],
+        );
+    }
     for ro in ["/usr", "/etc", "/opt/zelcage", "/proc"] {
         push(&mut a, ["--ro", ro]);
     }
@@ -516,6 +562,7 @@ mod tests {
                 cols: 120,
                 rows: 40,
             },
+            encoding: protocol::DEFAULT_ENCODING.to_owned(),
         }
     }
 
@@ -545,11 +592,43 @@ mod tests {
         assert!(a.contains(&"--unshare-net".to_owned()));
         assert!(a.contains(&"--unshare-pid".to_owned()));
         assert!(a.contains(&"--clearenv".to_owned()));
+        assert!(a.contains(&SANDBOX_ZC_ENC.to_owned()));
+        assert!(a.contains(&SANDBOX_ZC_SHELL.to_owned()));
+        assert!(a.contains(&"ZELCAGE_REAL_SHELL".to_owned()));
+        assert!(a.contains(&"ZELCAGE_ENCODING".to_owned()));
     }
 
     #[test]
     fn network_opt_in() {
         assert!(!argv_str(true).contains(&"--unshare-net".to_owned()));
+        assert!(!argv_str(true).contains(&"--egress-socket".to_owned()));
+
+        let c = cfg();
+        let mut s = spec(true);
+        s.policy.network_mode = Some(protocol::NetworkMode::RestrictedEgress);
+        let paths = SessionPaths::new(&c.state_root, &s.session_id);
+        let layout = vec![("/bin".into(), Some("usr/bin".into()))];
+        let restricted: Vec<String> = build_argv(&c, &s, &paths, &layout)
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(restricted.contains(&"--unshare-net".to_owned()));
+        assert!(restricted.contains(&"--egress-socket".to_owned()));
+        assert!(restricted.contains(&paths.egress_socket().to_string_lossy().into_owned()));
+        assert!(restricted.contains(&paths.host_etc_hosts().to_string_lossy().into_owned()));
+        assert!(restricted.contains(&paths.host_etc_resolv_conf().to_string_lossy().into_owned()));
+        let host_argv = argv_str(true);
+        assert!(!host_argv.contains(&paths.host_etc_hosts().to_string_lossy().into_owned()));
+        assert!(!host_argv.contains(&paths.host_etc_resolv_conf().to_string_lossy().into_owned()));
+        assert!(host_argv.windows(3).any(|w| {
+            w[0] == "--ro-bind-try" && w[1] == "/etc/resolv.conf" && w[2] == "/etc/resolv.conf"
+        }));
+
+        let disabled_argv = argv_str(false);
+        assert!(disabled_argv.contains(&paths.host_etc_hosts().to_string_lossy().into_owned()));
+        assert!(
+            disabled_argv.contains(&paths.host_etc_resolv_conf().to_string_lossy().into_owned())
+        );
     }
 
     #[test]

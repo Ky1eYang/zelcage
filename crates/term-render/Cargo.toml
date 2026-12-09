@@ -1,11 +1,18 @@
 [package]
-name = "term-render"
-description = "ANSI grid parsing to PNG/WebP and plain-text previews (pure CPU, synchronous)"
+name = "zelcage-term-render"
+description = "Pure-Rust ANSI terminal grid rasterizer to PNG/WebP and plain-text previews"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+name = "term_render"
+path = "src/lib.rs"
 
 [dependencies]
 cosmic-text.workspace = true

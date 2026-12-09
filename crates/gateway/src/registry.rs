@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use protocol::SessionId;
+use protocol::{EgressPolicy, NetworkMode, SessionId};
 use sandbox_runner::{AnchorClient, CgroupStats, ZellijCtl};
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -30,6 +30,10 @@ pub enum SessionState {
 #[derive(Debug)]
 pub enum SessionCmd {
     Close(tokio::sync::oneshot::Sender<Result<(), String>>),
+    UpdateEgress {
+        policy: EgressPolicy,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Live handles for a running session (lock-free access to stats/state/anchor).
@@ -39,6 +43,7 @@ pub struct SessionRuntime {
     pub anchor: Arc<AnchorClient>,
     pub state_rx: watch::Receiver<SessionState>,
     pub stats_rx: watch::Receiver<Option<CgroupStats>>,
+    pub egress_rx: watch::Receiver<Option<EgressPolicy>>,
     pub wait_permits: Arc<Semaphore>,
     pub cmd_tx: mpsc::Sender<SessionCmd>,
 }
@@ -52,6 +57,7 @@ pub struct SessionEntry {
     pub workspace: String,
     pub initial_cols: u16,
     pub initial_rows: u16,
+    pub network_mode: NetworkMode,
     pub created_at_ms: u64,
     pub state: RwLock<SessionState>,
     pub runtime: Option<Arc<SessionRuntime>>,
@@ -65,6 +71,7 @@ pub struct SessionSummary {
     pub workspace: String,
     pub initial_cols: u16,
     pub initial_rows: u16,
+    pub network_mode: NetworkMode,
     pub created_at_ms: u64,
     pub state: SessionState,
     pub stats: Option<CgroupStats>,
@@ -78,6 +85,12 @@ impl SessionEntry {
         self.state.read().map_or(SessionState::Closing, |s| *s)
     }
 
+    pub fn current_egress_policy(&self) -> Option<EgressPolicy> {
+        self.runtime
+            .as_ref()
+            .and_then(|rt| rt.egress_rx.borrow().clone())
+    }
+
     pub fn summary(&self) -> SessionSummary {
         SessionSummary {
             session_id: self.session_id.clone(),
@@ -85,6 +98,7 @@ impl SessionEntry {
             workspace: self.workspace.clone(),
             initial_cols: self.initial_cols,
             initial_rows: self.initial_rows,
+            network_mode: self.network_mode,
             created_at_ms: self.created_at_ms,
             state: self.current_state(),
             stats: self.runtime.as_ref().and_then(|rt| *rt.stats_rx.borrow()),
@@ -165,6 +179,7 @@ mod tests {
             workspace: "/tmp".into(),
             initial_cols: 120,
             initial_rows: 40,
+            network_mode: NetworkMode::Host,
             created_at_ms: 0,
             state: RwLock::new(SessionState::Running),
             runtime: None,

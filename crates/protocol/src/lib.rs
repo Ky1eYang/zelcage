@@ -4,6 +4,7 @@
 //! both the host (gateway) and `wasm32-wasip1` (bridge plugin).
 
 pub mod bridge;
+pub mod encoding;
 pub mod ids;
 pub mod recording;
 pub mod sandbox;
@@ -12,9 +13,14 @@ pub mod tools;
 pub mod topology;
 pub mod wait;
 
+pub use encoding::{DEFAULT_ENCODING, SUPPORTED_ENCODINGS, normalize_encoding_label};
 pub use ids::{IdError, PaneId, SessionId, TabId};
 pub use recording::{GifExportRequest, RecordingStatus, RecordingSummary};
-pub use sandbox::SandboxPolicy;
+pub use sandbox::{
+    DEFAULT_DENY_CIDRS, EgressPolicy, IpCidr, MAX_DENY_CIDRS, MAX_LOOPBACK_PORTS,
+    NetworkDefaultsView, NetworkMode, SandboxPolicy, SessionNetworkView,
+    UpdateNetworkDefaultsInput, UpdateSessionNetworkInput, normalize_ip,
+};
 pub use snapshot::{Cursor, SnapshotData};
 pub use topology::{Geometry, PaneInfo, TabInfo, Topology};
 pub use wait::{WaitConfig, WaitMode, WaitStatus};

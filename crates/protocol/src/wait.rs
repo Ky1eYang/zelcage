@@ -15,7 +15,7 @@ pub const MAX_IDLE_MS: u32 = 10_000;
 /// Upper bound on regex source length to keep compilation cost O(1).
 pub const MAX_REGEX_LEN: usize = 1024;
 
-/// Wait strategy mode: `none`, `fixed_ms`, `idle` (default), or `regex`.
+/// Wait strategy mode: `none` (return immediately), `fixed_ms` (sleep `fixed_ms`), `idle` (default; wait for `idle_ms` of quiet output), or `regex` (wait until pane matches `regex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -27,14 +27,14 @@ pub enum WaitMode {
     Regex,
 }
 
-/// Post-action wait config; defaults to `idle` (500ms) with a 10000ms ceiling. See `zelcage-guide` prompt for full semantics.
+/// Post-action wait config; defaults to `idle` (500ms quiet window) with a 10000ms ceiling. Results return `SnapshotData` with `wait_status` (`none`, `completed`, `idle`, `matched`, or `timeout`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WaitConfig {
-    /// Wait mode (default: `idle`).
+    /// Wait mode (`none`, `fixed_ms`, `idle` [default], or `regex`).
     #[serde(default)]
     pub mode: WaitMode,
-    /// Fixed delay in ms (0..=30000); required when `mode` is `fixed_ms`.
+    /// Fixed delay in ms (0..=30000, capped by `timeout_ms`); required when `mode = "fixed_ms"` (e.g. `1500`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 0, max = 30_000)))]
     pub fixed_ms: Option<u32>,
@@ -42,10 +42,10 @@ pub struct WaitConfig {
     #[serde(default = "default_idle_ms")]
     #[cfg_attr(feature = "schema", schemars(range(min = 100, max = 10_000)))]
     pub idle_ms: u32,
-    /// Rust regex (<=1024 bytes); required when `mode` is `regex`.
+    /// Rust regex pattern (<=1024 bytes) matched against ANSI-stripped viewport lines (5-line overlap window; no implicit `(?m)`); required when `mode = "regex"` (e.g. `"BUILD_OK"` or `"\\$ $"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
-    /// Hard wait ceiling in ms (500..=120000, default 10000).
+    /// Hard wait ceiling in ms (500..=120000, default 10000). Timeouts return `SnapshotData` with `wait_status = "timeout"` rather than an RPC error.
     #[serde(default = "default_timeout_ms")]
     #[cfg_attr(feature = "schema", schemars(range(min = 500, max = 120_000)))]
     pub timeout_ms: u32,
