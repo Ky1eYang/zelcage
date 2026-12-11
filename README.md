@@ -1,6 +1,6 @@
 # zelcage
 
-**Sandboxed Linux terminal orchestration for human–AI co-viewing over Web & MCP** (`v0.2.2`)
+**Sandboxed Linux terminal orchestration for human–AI co-viewing over Web & MCP** (`v0.2.3`)
 
 [English](README.md) | [简体中文](docs/README_zh.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 

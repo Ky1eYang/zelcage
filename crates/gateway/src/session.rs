@@ -1,5 +1,6 @@
 //! Session lifecycle manager, supervisor actor, and tool execution.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -190,6 +191,24 @@ impl Default for GatewayEgressConfig {
     }
 }
 
+/// Runtime (in-memory) gateway default sandbox environment (extra RO `PATH` dirs & RW shared output dir).
+#[derive(Debug, Clone)]
+pub struct GatewayEnvironmentConfig {
+    pub extra_paths: Vec<String>,
+    pub shared_dir_enabled: bool,
+    pub shared_dir: PathBuf,
+}
+
+impl GatewayEnvironmentConfig {
+    pub fn from_workspace_root(workspace_root: &Path) -> Self {
+        Self {
+            extra_paths: Vec::new(),
+            shared_dir_enabled: false,
+            shared_dir: workspace_root.join("shared"),
+        }
+    }
+}
+
 /// Central coordinator owning the sandbox runner, registry, DB, render pool,
 /// and tracked background actor tasks.
 #[derive(Debug, Clone)]
@@ -200,6 +219,7 @@ pub struct SessionManager {
     pub render_pool: RenderPool,
     pub gif_pool: GifExportPool,
     pub egress_config: Arc<RwLock<GatewayEgressConfig>>,
+    pub env_config: Arc<RwLock<GatewayEnvironmentConfig>>,
     pub default_encoding: String,
     pub tracker: TaskTracker,
     pub shutdown: CancellationToken,
@@ -215,6 +235,8 @@ impl SessionManager {
         shutdown: CancellationToken,
     ) -> Self {
         let gif_pool = GifExportPool::from_runner_config(runner.config());
+        let env_cfg =
+            GatewayEnvironmentConfig::from_workspace_root(&runner.config().workspace_root);
         Self {
             runner,
             db,
@@ -222,6 +244,7 @@ impl SessionManager {
             render_pool,
             gif_pool,
             egress_config: Arc::new(RwLock::new(GatewayEgressConfig::default())),
+            env_config: Arc::new(RwLock::new(env_cfg)),
             default_encoding: DEFAULT_ENCODING.to_owned(),
             tracker,
             shutdown,
@@ -231,6 +254,14 @@ impl SessionManager {
     #[must_use]
     pub fn with_egress_config(self, cfg: GatewayEgressConfig) -> Self {
         if let Ok(mut guard) = self.egress_config.write() {
+            *guard = cfg;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_environment_config(self, cfg: GatewayEnvironmentConfig) -> Self {
+        if let Ok(mut guard) = self.env_config.write() {
             *guard = cfg;
         }
         self
@@ -247,6 +278,69 @@ impl SessionManager {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn env_config_snapshot(&self) -> GatewayEnvironmentConfig {
+        self.env_config.read().map_or_else(
+            |_| GatewayEnvironmentConfig::from_workspace_root(&self.runner.config().workspace_root),
+            |g| g.clone(),
+        )
+    }
+
+    /// Returns the active runtime (in-memory) sandbox environment defaults.
+    pub fn environment_defaults_view(&self) -> protocol::EnvironmentDefaultsView {
+        let cfg = self.env_config_snapshot();
+        protocol::EnvironmentDefaultsView {
+            extra_paths: cfg.extra_paths,
+            shared_dir_enabled: cfg.shared_dir_enabled,
+            shared_dir: cfg.shared_dir.to_string_lossy().into_owned(),
+            shared_dir_mount: sandbox_runner::paths::SANDBOX_SHARED.to_owned(),
+        }
+    }
+
+    /// Validates and updates runtime (in-memory) sandbox environment defaults (resets on restart).
+    pub async fn update_environment_defaults(
+        &self,
+        input: &protocol::UpdateEnvironmentDefaultsInput,
+    ) -> Result<protocol::EnvironmentDefaultsView, GatewayError> {
+        input.validate()?;
+        let (canonical_paths, _) =
+            sandbox_runner::spec::resolve_extra_paths(self.runner.config(), &input.extra_paths)
+                .await
+                .map_err(|e| GatewayError::BadRequest(e.to_string()))?;
+        let current_env = self.env_config_snapshot();
+        let shared_dir = match input.shared_dir.as_deref() {
+            Some(raw) if raw.trim().is_empty() => {
+                self.runner.config().workspace_root.join("shared")
+            }
+            Some(raw) => sandbox_runner::spec::resolve_shared_dir(self.runner.config(), Some(raw))
+                .await
+                .map_err(|e| GatewayError::BadRequest(e.to_string()))?,
+            None if input.shared_dir_enabled => {
+                let existing = current_env.shared_dir.to_string_lossy();
+                sandbox_runner::spec::resolve_shared_dir(
+                    self.runner.config(),
+                    Some(existing.as_ref()),
+                )
+                .await
+                .map_err(|e| GatewayError::BadRequest(e.to_string()))?
+            }
+            None => current_env.shared_dir,
+        };
+        let normalized_paths: Vec<String> = canonical_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        {
+            let mut guard = self
+                .env_config
+                .write()
+                .map_err(|_| GatewayError::Internal("env config lock poisoned".into()))?;
+            guard.extra_paths = normalized_paths;
+            guard.shared_dir_enabled = input.shared_dir_enabled;
+            guard.shared_dir = shared_dir;
+        }
+        Ok(self.environment_defaults_view())
     }
 
     pub fn default_network_mode(&self) -> NetworkMode {
@@ -370,6 +464,57 @@ impl SessionManager {
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
         let workspace_path = self.resolve_create_workspace(&input, &session_id).await?;
         let workspace_str = workspace_path.to_string_lossy().into_owned();
+        let env_cfg = self.env_config_snapshot();
+        if enforce_runtime_ceiling
+            && input.sandbox_policy.shared_dir_enabled == Some(true)
+            && !env_cfg.shared_dir_enabled
+        {
+            return Err(GatewayError::BadRequest(
+                "MCP callers cannot enable shared_dir when disabled by gateway environment defaults"
+                    .into(),
+            ));
+        }
+        let raw_extra_paths = input
+            .sandbox_policy
+            .extra_paths
+            .as_deref()
+            .unwrap_or(&env_cfg.extra_paths);
+        let (extra_path_entries, extra_ro_mounts) =
+            sandbox_runner::spec::resolve_extra_paths(self.runner.config(), raw_extra_paths)
+                .await
+                .map_err(|e| GatewayError::BadRequest(e.to_string()))?;
+        if enforce_runtime_ceiling && input.sandbox_policy.extra_paths.is_some() {
+            for entry in &extra_path_entries {
+                let entry_str = entry.to_string_lossy();
+                if !env_cfg
+                    .extra_paths
+                    .iter()
+                    .any(|allowed| allowed == entry_str.as_ref())
+                {
+                    return Err(GatewayError::BadRequest(
+                        "MCP extra_paths must be a subset of gateway-configured environment defaults"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        let use_shared = input
+            .sandbox_policy
+            .shared_dir_enabled
+            .unwrap_or(env_cfg.shared_dir_enabled);
+        let shared_dir = if use_shared {
+            let raw_shared = env_cfg.shared_dir.to_string_lossy();
+            Some(
+                sandbox_runner::spec::resolve_shared_dir(
+                    self.runner.config(),
+                    Some(raw_shared.as_ref()),
+                )
+                .await
+                .map_err(|e| GatewayError::BadRequest(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let created_ms = unix_ms();
 
         self.db
@@ -396,6 +541,9 @@ impl SessionManager {
                 rows: input.initial_rows,
             },
             encoding,
+            extra_path_entries,
+            extra_ro_mounts,
+            shared_dir,
         };
         let mut handle = match self
             .runner
@@ -1192,10 +1340,9 @@ async fn run_session_actor(mut ctx: ActorCtx) {
     let destroy_res = ctx.handle.destroy().await.map_err(|e| e.to_string());
     let closed_ms = unix_ms();
     if let Some(rec) = recorder {
-        let rec_flush = Arc::clone(&rec);
+        let rec_finish = Arc::clone(&rec);
         let _ = tokio::task::spawn_blocking(move || {
-            rec_flush.flush_blocking(Duration::from_secs(1));
-            rec_flush.finish();
+            rec_finish.finish_blocking(Duration::from_secs(2));
         })
         .await;
         let st = rec.stats();
@@ -1714,7 +1861,11 @@ fn unix_ms() -> i64 {
 
 async fn cleanup_aborted_recorder(recorder: Option<&Arc<CastRecorder>>) {
     if let Some(rec) = recorder {
-        rec.finish();
+        let rec_finish = Arc::clone(rec);
+        let _ = tokio::task::spawn_blocking(move || {
+            rec_finish.finish_blocking(Duration::from_secs(1));
+        })
+        .await;
         let _ = tokio::fs::remove_file(rec.path()).await;
     }
 }

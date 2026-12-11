@@ -1,7 +1,7 @@
 ---
 name: zelcage-sandbox
 description: Operate sandboxed Zellij terminal sessions via zelcage MCP tools with focus-free targeting, structured waits, and human-observable workflows.
-version: "0.2.2"
+version: "0.2.3"
 allowed-tools:
   - create_session
   - close_session

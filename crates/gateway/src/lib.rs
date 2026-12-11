@@ -13,4 +13,5 @@ pub mod routes;
 pub mod session;
 pub mod skills;
 pub mod wait;
+pub mod workspace;
 pub mod ws;

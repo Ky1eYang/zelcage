@@ -41,6 +41,9 @@ async fn main() -> anyhow::Result<()> {
             rows: 40,
         },
         encoding: protocol::DEFAULT_ENCODING.to_owned(),
+        extra_path_entries: Vec::new(),
+        extra_ro_mounts: Vec::new(),
+        shared_dir: None,
     };
     let mut handle = runner.spawn(spec).await?;
     if let Ok(secs) = std::env::var("SMOKE_HOLD") {

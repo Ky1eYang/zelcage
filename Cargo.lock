@@ -5663,7 +5663,7 @@ dependencies = [
 
 [[package]]
 name = "zelcage"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -5694,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "zelcage-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "schemars",
  "serde",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "zelcage-sandbox-runner"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5720,12 +5720,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vt100",
  "zelcage-protocol",
 ]
 
 [[package]]
 name = "zelcage-term-render"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cosmic-text",
  "image-webp",
@@ -5737,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "zelcage-zellij-bridge-plugin"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",

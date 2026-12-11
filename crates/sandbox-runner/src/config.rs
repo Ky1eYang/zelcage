@@ -68,6 +68,7 @@ impl RunnerConfig {
         let denied_paths = home
             .iter()
             .flat_map(|h| {
+                let canon_h = std::fs::canonicalize(h).unwrap_or_else(|_| h.clone());
                 [
                     ".ssh",
                     ".aws",
@@ -78,7 +79,7 @@ impl RunnerConfig {
                     ".netrc",
                 ]
                 .into_iter()
-                .map(|p| h.join(p))
+                .map(move |p| canon_h.join(p))
             })
             .collect();
         let workspace_root = home

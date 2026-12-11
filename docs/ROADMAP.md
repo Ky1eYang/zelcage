@@ -8,6 +8,13 @@ This document tracks the versioned evolution of **zelcage** — from initial Lin
 
 ### `v0.2.x` — Network Hardening, Multi-Encoding & Release Readiness
 
+#### `v0.2.3` — Persistent Workspace UX, Rolling `.cast` Ring & `RulerNav` Compliance
+- **Configurable `PATH` & `/shared` RW output area**: Added runtime in-memory `GET/PUT /api/settings/environment`, CLI `--default-path` / `--shared-dir` / `--shared-dir-enabled`, MCP ceiling guardrails, and Dashboard Environment Defaults editor.
+- **Sandbox `~` bound to session workspace**: Pointed `$HOME` directly to `spec.workspace` while isolating Zellij config/cache and shell hooks in `/run/zelcage-meta`.
+- **Workspaces inspector & safe cleanup**: Added bounded directory listing, UTF-8 text preview, streaming file download, and active-session-guarded deletion (`GET/DELETE /api/workspaces`).
+- **4-segment rolling `.cast` ring with `vt100` keyframes**: Retains the latest recording window within `max_recording_bytes` in O(1) per event with timestamp rebasing from `0.000`.
+- **Left `RulerNav` overhaul**: Aligned `SectionRuler` with `drafting-ui` (`>= 1400px` clear left gutter, `scroll-margin-top`, bottom-of-page clamp, and `scrollend` click lock).
+
 #### `v0.2.2` — Unified Single-Binary Packaging & Open-Source Standards
 - **Unified Cargo `build.rs` packaging**: `zelcage-gateway` defaults to the `bundle` feature, compiling and embedding `zellij-bridge-plugin.wasm`, `zelcage-sandbox-init`, and `web/dist` strictly inside `OUT_DIR` (with `ZELCAGE_SKIP_BUNDLE=1` / `--no-default-features` fast-dev escape hatches and `ZELCAGE_PREBUILT_*` overrides). Runtime atomically extracts sandbox assets by SHA-256 into `$XDG_RUNTIME_DIR/zellij-gw/assets/<hash>/` and serves the Dashboard directly from memory.
 - **Cargo `crates.io`-ready naming & metadata**: Renamed workspace packages to `zelcage-*` (`zelcage-protocol`, `zelcage-sandbox-runner`, `zelcage-term-render`, `zelcage-zellij-bridge-plugin`, `zelcage-gateway`) and populated full repository, license, keyword, and category metadata.

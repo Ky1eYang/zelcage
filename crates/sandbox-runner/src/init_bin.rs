@@ -128,8 +128,24 @@ fn run_zc_shell(is_login: bool, args: Vec<OsString>) -> ExitCode {
         eprintln!("zc-shell: invalid ZELCAGE_ENCODING `{raw_enc}`, falling back to utf-8");
         TerminalEncoding::Utf8
     });
-    let mut final_args = Vec::with_capacity(args.len() + 1);
-    if is_login && !args.iter().any(|a| a == "-l" || a == "--login") {
+    let is_bash = shell
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "bash");
+    let only_login_or_empty = args.iter().all(|a| a == "-l" || a == "--login");
+    let mut final_args = Vec::with_capacity(args.len() + 3);
+    if is_bash && only_login_or_empty {
+        if let Some(rcfile) = std::env::var_os("ZELCAGE_BASHRC") {
+            // Note: GNU Bash ignores `--rcfile` when `-l`/`--login` is present, so omit `-l`.
+            final_args.push(OsString::from("--rcfile"));
+            final_args.push(rcfile);
+            final_args.push(OsString::from("-i"));
+            return run_pty_enc(enc, &shell, &final_args);
+        }
+        if is_login && !args.iter().any(|a| a == "-l" || a == "--login") {
+            final_args.push(OsString::from("-l"));
+        }
+    } else if is_login && !args.iter().any(|a| a == "-l" || a == "--login") {
         final_args.push(OsString::from("-l"));
     }
     final_args.extend(args);

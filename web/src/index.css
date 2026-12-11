@@ -974,22 +974,32 @@ dialog.mc-dialog::backdrop {
 }
 
 /* ==========================================================================
-   Left Vertical Ruler Navigation (>= 1280px)
+   Adaptive Vertical Ruler Navigation (drafting-ui, left/right, >= 1400px)
    ========================================================================== */
 .mc-ruler {
   position: fixed;
-  left: 1.25rem;
   top: 50%;
   transform: translateY(-50%);
-  z-index: 20;
+  z-index: 30;
   display: none;
   flex-direction: column;
-  gap: 0.625rem;
-  border-left: 1px solid var(--border);
-  padding-left: 0.625rem;
+  gap: 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  pointer-events: none;
 }
 
-@media (min-width: 1280px) {
+.mc-ruler[data-side='left'] {
+  left: 1.25rem;
+  align-items: flex-start;
+}
+
+.mc-ruler[data-side='right'] {
+  right: 1.25rem;
+  align-items: flex-end;
+}
+
+@media (min-width: 1400px) {
   .mc-ruler {
     display: flex;
   }
@@ -1000,41 +1010,59 @@ dialog.mc-dialog::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  font-family: var(--font-mono);
-  font-size: 0.6875rem;
+  min-block-size: 28px;
   color: var(--text-3);
   text-decoration: none;
-  padding: 0.2rem 0.25rem;
+  cursor: pointer;
+  pointer-events: auto;
   transition: color 140ms ease;
 }
 
-.mc-ruler-item::before {
-  content: '';
-  position: absolute;
-  left: -0.6875rem;
-  width: 6px;
+.mc-ruler[data-side='right'] .mc-ruler-item {
+  flex-direction: row-reverse;
+}
+
+.mc-ruler-tick {
+  width: 12px;
   height: 1px;
   background-color: var(--border-strong);
   transition:
-    width 140ms ease,
-    background-color 140ms ease;
+    width 180ms ease,
+    background-color 180ms ease;
 }
 
 .mc-ruler-item[aria-current='true'] {
   color: var(--text);
 }
 
-.mc-ruler-item[aria-current='true']::before {
-  width: 10px;
+.mc-ruler-item[aria-current='true'] .mc-ruler-tick {
+  width: 22px;
   background-color: var(--accent);
 }
 
 .mc-ruler-title {
+  position: absolute;
+  left: calc(100% + 0.5rem);
   opacity: 0;
   pointer-events: none;
   white-space: nowrap;
   color: var(--text-2);
-  transition: opacity 150ms ease;
+  background: var(--bg);
+  padding: 0.1rem 0.35rem;
+  transition: opacity 160ms ease;
+}
+
+.mc-ruler[data-side='right'] .mc-ruler-title {
+  left: auto;
+  right: calc(100% + 0.5rem);
+}
+
+#overview,
+#create-session,
+#active-sessions,
+#workspaces,
+#recordings {
+  scroll-margin-top: 4.75rem;
 }
 
 @media (prefers-reduced-motion: no-preference) {

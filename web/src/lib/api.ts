@@ -154,6 +154,132 @@ export function updateSessionNetwork(
   })
 }
 
+export interface EnvironmentDefaultsView {
+  extra_paths: string[]
+  shared_dir_enabled: boolean
+  shared_dir: string
+  shared_dir_mount: string
+}
+
+export interface UpdateEnvironmentDefaultsInput {
+  extra_paths: string[]
+  shared_dir_enabled: boolean
+  shared_dir?: string
+}
+
+export function getEnvironmentSettings(signal?: AbortSignal): Promise<EnvironmentDefaultsView> {
+  return apiFetch<EnvironmentDefaultsView>('/api/settings/environment', signal ? { signal } : {})
+}
+
+export function updateEnvironmentSettings(
+  input: UpdateEnvironmentDefaultsInput,
+): Promise<EnvironmentDefaultsView> {
+  return apiFetch<EnvironmentDefaultsView>('/api/settings/environment', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
+export type WorkspaceStatus = 'running' | 'shared' | 'idle'
+
+export interface WorkspaceSummary {
+  name: string
+  path: string
+  status: WorkspaceStatus
+  active_sessions: number
+  size_bytes: number
+  size_truncated: boolean
+  entry_count: number
+  modified_at_ms: number
+}
+
+export interface WorkspaceEntry {
+  name: string
+  rel_path: string
+  is_dir: boolean
+  is_symlink: boolean
+  size_bytes: number
+  modified_at_ms: number
+}
+
+export interface WorkspaceTreeResponse {
+  workspace: string
+  rel_path: string
+  entries: WorkspaceEntry[]
+  truncated: boolean
+}
+
+export interface WorkspaceFilePreview {
+  workspace: string
+  rel_path: string
+  size_bytes: number
+  is_binary: boolean
+  truncated: boolean
+  content?: string | null
+}
+
+export function listWorkspaces(signal?: AbortSignal): Promise<WorkspaceSummary[]> {
+  return apiFetch<WorkspaceSummary[]>('/api/workspaces', signal ? { signal } : {})
+}
+
+export function getWorkspaceTree(
+  name: string,
+  relPath = '',
+  signal?: AbortSignal,
+): Promise<WorkspaceTreeResponse> {
+  const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : ''
+  return apiFetch<WorkspaceTreeResponse>(
+    `/api/workspaces/${encodeURIComponent(name)}/tree${qs}`,
+    signal ? { signal } : {},
+  )
+}
+
+export function previewWorkspaceFile(
+  name: string,
+  relPath: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceFilePreview> {
+  return apiFetch<WorkspaceFilePreview>(
+    `/api/workspaces/${encodeURIComponent(name)}/file?path=${encodeURIComponent(relPath)}`,
+    signal ? { signal } : {},
+  )
+}
+
+export async function downloadWorkspaceFile(name: string, relPath: string): Promise<void> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(name)}/download?path=${encodeURIComponent(relPath)}`,
+    { headers },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  const blob = await res.blob()
+  const filename = relPath.split('/').pop() || 'download'
+  const url = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+export async function deleteWorkspace(name: string): Promise<void> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+    headers,
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+}
+
 export interface CreateSessionInput {
   name?: string
   workspace?: string
@@ -167,6 +293,8 @@ export interface CreateSessionInput {
     network_enabled?: boolean
     network_mode?: NetworkMode
     egress_policy?: EgressPolicy
+    extra_paths?: string[]
+    shared_dir_enabled?: boolean
   }
   record?: boolean
 }

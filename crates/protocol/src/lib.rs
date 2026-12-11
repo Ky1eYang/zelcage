@@ -12,18 +12,23 @@ pub mod snapshot;
 pub mod tools;
 pub mod topology;
 pub mod wait;
+pub mod workspace;
 
 pub use encoding::{DEFAULT_ENCODING, SUPPORTED_ENCODINGS, normalize_encoding_label};
 pub use ids::{IdError, PaneId, SessionId, TabId};
 pub use recording::{GifExportRequest, RecordingStatus, RecordingSummary};
 pub use sandbox::{
-    DEFAULT_DENY_CIDRS, EgressPolicy, IpCidr, MAX_DENY_CIDRS, MAX_LOOPBACK_PORTS,
-    NetworkDefaultsView, NetworkMode, SandboxPolicy, SessionNetworkView,
-    UpdateNetworkDefaultsInput, UpdateSessionNetworkInput, normalize_ip,
+    DEFAULT_DENY_CIDRS, EgressPolicy, EnvironmentDefaultsView, IpCidr, MAX_DENY_CIDRS,
+    MAX_EXTRA_PATHS, MAX_LOOPBACK_PORTS, MAX_PATH_ENTRY_LEN, NetworkDefaultsView, NetworkMode,
+    SandboxPolicy, SessionNetworkView, UpdateEnvironmentDefaultsInput, UpdateNetworkDefaultsInput,
+    UpdateSessionNetworkInput, normalize_ip, validate_host_path_entry,
 };
 pub use snapshot::{Cursor, SnapshotData};
 pub use topology::{Geometry, PaneInfo, TabInfo, Topology};
 pub use wait::{WaitConfig, WaitMode, WaitStatus};
+pub use workspace::{
+    WorkspaceEntry, WorkspaceFilePreview, WorkspaceStatus, WorkspaceSummary, WorkspaceTreeResponse,
+};
 
 /// Error returned by `validate()` methods at API boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -9,7 +9,7 @@ use gateway::db::SessionDb;
 use gateway::registry::Registry;
 use gateway::render_pool::RenderPool;
 use gateway::routes::router;
-use gateway::session::{GatewayEgressConfig, SessionManager};
+use gateway::session::{GatewayEgressConfig, GatewayEnvironmentConfig, SessionManager};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use protocol::{IpCidr, MAX_DENY_CIDRS, MAX_LOOPBACK_PORTS, NetworkMode, normalize_encoding_label};
 use sandbox_runner::{RunnerConfig, SandboxRunner};
@@ -134,6 +134,19 @@ struct Cli {
         default_value = "utf-8"
     )]
     default_encoding: String,
+    /// Extra host tool directories mounted read-only and prepended to sandbox `PATH` (repeatable or comma-separated).
+    #[arg(
+        long = "default-path",
+        env = "ZELCAGE_DEFAULT_PATH",
+        value_delimiter = ','
+    )]
+    default_paths: Vec<String>,
+    /// Shared read-write output directory mounted at `/shared` inside sessions (default `<workspace-root>/shared`; setting this flag enables it by default).
+    #[arg(long = "shared-dir", env = "ZELCAGE_SHARED_DIR")]
+    shared_dir: Option<String>,
+    /// Enable mounting the shared read-write output directory at `/shared` by default for new sessions.
+    #[arg(long = "shared-dir-enabled", env = "ZELCAGE_SHARED_DIR_ENABLED")]
+    shared_dir_enabled: bool,
 
     // --- Optional OAuth2 for /mcp ---
     #[arg(long, env = "ZELCAGE_OAUTH2_ISSUER")]
@@ -187,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
     let default_encoding = normalize_encoding_label(&cli.default_encoding)
         .map_err(|e| anyhow::anyhow!("--default-encoding: {e}"))?
         .to_owned();
+    let env_config = build_environment_config(&cli, &runner_cfg).await?;
     let egress_config_base = build_egress_config(&cli)?;
     let listener = tokio::net::TcpListener::bind(cli.listen)
         .await
@@ -210,6 +224,7 @@ async fn main() -> anyhow::Result<()> {
             shutdown.clone(),
         )
         .with_egress_config(egress_config)
+        .with_environment_config(env_config)
         .with_default_encoding(default_encoding.clone()),
     );
     sessions.reconcile_on_startup().await;
@@ -275,6 +290,37 @@ fn build_runner_config(cli: &Cli) -> anyhow::Result<RunnerConfig> {
     }
     apply_recording_cli_opts(cli, &mut runner_cfg)?;
     Ok(runner_cfg)
+}
+
+async fn build_environment_config(
+    cli: &Cli,
+    runner_cfg: &RunnerConfig,
+) -> anyhow::Result<GatewayEnvironmentConfig> {
+    let raw_paths: Vec<String> = cli
+        .default_paths
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (canonical_paths, _) = sandbox_runner::spec::resolve_extra_paths(runner_cfg, &raw_paths)
+        .await
+        .map_err(|e| anyhow::anyhow!("--default-path: {e}"))?;
+    let shared_dir_enabled = cli.shared_dir_enabled || cli.shared_dir.is_some();
+    let shared_dir = if shared_dir_enabled {
+        sandbox_runner::spec::resolve_shared_dir(runner_cfg, cli.shared_dir.as_deref())
+            .await
+            .map_err(|e| anyhow::anyhow!("--shared-dir: {e}"))?
+    } else {
+        runner_cfg.workspace_root.join("shared")
+    };
+    Ok(GatewayEnvironmentConfig {
+        extra_paths: canonical_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        shared_dir_enabled,
+        shared_dir,
+    })
 }
 
 fn build_egress_config(cli: &Cli) -> anyhow::Result<GatewayEgressConfig> {

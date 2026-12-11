@@ -159,37 +159,136 @@ interface RulerSection {
 
 interface SectionRulerProps {
   sections: readonly RulerSection[]
+  side?: 'left' | 'right'
 }
 
-export function SectionRuler({ sections }: SectionRulerProps) {
+export function SectionRuler({ sections, side = 'left' }: SectionRulerProps) {
   const [activeId, setActiveId] = useState<string>(sections[0]?.id ?? '')
+  const lockedIdRef = useRef<string | null>(null)
+  const stickyBottomRef = useRef<boolean>(false)
+  const unlockTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    const updateActive = () => {
-      const offset = 140
+    let raf = 0
+
+    const computeActive = () => {
+      raf = 0
+      const scrollTop = window.scrollY || document.documentElement.scrollTop || 0
+      const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+      // Release sticky-bottom lock if user dragged scrollbar thumb upward.
+      if (stickyBottomRef.current && scrollTop < maxScroll - 4) {
+        stickyBottomRef.current = false
+        lockedIdRef.current = null
+      }
+      if (lockedIdRef.current !== null) return
+
+      // Bottom-of-page clamp so short trailing sections always activate the final tick.
+      if (maxScroll > 0 && scrollTop >= maxScroll - 2) {
+        const last = sections[sections.length - 1]?.id
+        if (last) {
+          setActiveId((prev) => (prev === last ? prev : last))
+          return
+        }
+      }
+
+      const header = document.querySelector('header')
+      const headerHeight = header ? header.getBoundingClientRect().height : 56
+      const activationY = headerHeight + Math.min(120, window.innerHeight * 0.25)
+
       let current = sections[0]?.id ?? ''
       for (const s of sections) {
         const el = document.getElementById(s.id)
         if (!el) continue
-        if (el.getBoundingClientRect().top <= offset) {
+        if (el.getBoundingClientRect().top <= activationY) {
           current = s.id
         }
       }
       setActiveId((prev) => (prev === current ? prev : current))
     }
 
-    updateActive()
-    // Three fixed sections: each event is O(1). Skip setState when the active id is unchanged.
-    window.addEventListener('scroll', updateActive, { passive: true })
-    window.addEventListener('resize', updateActive, { passive: true })
+    const schedule = () => {
+      if (!raf) raf = window.requestAnimationFrame(computeActive)
+    }
+
+    const releaseSticky = () => {
+      if (stickyBottomRef.current) {
+        stickyBottomRef.current = false
+        lockedIdRef.current = null
+        schedule()
+      }
+    }
+
+    const onScrollEnd = () => {
+      if (!stickyBottomRef.current && lockedIdRef.current !== null) {
+        lockedIdRef.current = null
+        if (unlockTimerRef.current !== null) {
+          window.clearTimeout(unlockTimerRef.current)
+          unlockTimerRef.current = null
+        }
+      }
+    }
+
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (
+        stickyBottomRef.current &&
+        ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(e.key)
+      ) {
+        releaseSticky()
+      }
+    }
+
+    computeActive()
+    window.addEventListener('scroll', schedule, { passive: true })
+    window.addEventListener('resize', schedule, { passive: true })
+    window.addEventListener('scrollend', onScrollEnd, { passive: true })
+    window.addEventListener('wheel', releaseSticky, { passive: true })
+    window.addEventListener('touchmove', releaseSticky, { passive: true })
+    window.addEventListener('keydown', onKeyDown)
     return () => {
-      window.removeEventListener('scroll', updateActive)
-      window.removeEventListener('resize', updateActive)
+      if (raf) window.cancelAnimationFrame(raf)
+      if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current)
+      window.removeEventListener('scroll', schedule)
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('scrollend', onScrollEnd)
+      window.removeEventListener('wheel', releaseSticky)
+      window.removeEventListener('touchmove', releaseSticky)
+      window.removeEventListener('keydown', onKeyDown)
     }
   }, [sections])
 
+  const handleClick = (e: React.MouseEvent<HTMLAnchorElement>, id: string) => {
+    const target = document.getElementById(id)
+    if (!target) return
+    e.preventDefault()
+
+    const scrollTop = window.scrollY || document.documentElement.scrollTop || 0
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+    const header = document.querySelector('header')
+    const scrollOffset = (header ? header.getBoundingClientRect().height : 56) + 20
+    const rawTop = scrollTop + target.getBoundingClientRect().top - scrollOffset
+    const clampedTop = Math.min(Math.max(0, rawTop), maxScroll)
+
+    setActiveId(id)
+    lockedIdRef.current = id
+    stickyBottomRef.current = rawTop > maxScroll - 2
+    if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current)
+    if (!stickyBottomRef.current) {
+      unlockTimerRef.current = window.setTimeout(() => {
+        lockedIdRef.current = null
+        unlockTimerRef.current = null
+      }, 800)
+    }
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    window.scrollTo({
+      top: clampedTop,
+      behavior: reducedMotion ? 'auto' : 'smooth',
+    })
+    window.history.replaceState(null, '', `#${id}`)
+  }
+
   return (
-    <nav className="mc-ruler" aria-label="Page sections">
+    <nav className="mc-ruler" data-side={side} aria-label="Page sections">
       {sections.map((s) => {
         const isActive = activeId === s.id
         return (
@@ -197,9 +296,11 @@ export function SectionRuler({ sections }: SectionRulerProps) {
             key={s.id}
             href={`#${s.id}`}
             className="mc-ruler-item"
+            onClick={(e) => handleClick(e, s.id)}
             {...(isActive ? { 'aria-current': 'true' as const } : {})}
           >
-            <span className="mc-tabular">{isActive ? `>${s.index}` : s.index}</span>
+            <span className="mc-ruler-tick" aria-hidden="true" />
+            <span className="mc-tabular">{s.index}</span>
             <span className="mc-ruler-title">{s.title}</span>
           </a>
         )

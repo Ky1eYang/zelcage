@@ -31,6 +31,7 @@ landlock.workspace = true
 rustix.workspace = true
 portable-pty.workspace = true
 encoding_rs.workspace = true
+vt100.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

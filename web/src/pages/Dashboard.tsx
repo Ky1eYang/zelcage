@@ -11,10 +11,12 @@ import {
   StableLabel,
   ThemeToggle,
 } from '../components/BlueprintPrimitives.tsx'
+import { EnvironmentDefaultsSection } from '../components/EnvironmentDefaultsPanel.tsx'
 import {
   NetworkDefaultsSection,
   SessionNetworkModal,
 } from '../components/NetworkPolicyPanel.tsx'
+import { WorkspacesSection } from '../components/WorkspacesSection.tsx'
 import {
   clearToken,
   createSession,
@@ -50,7 +52,8 @@ const RULER_SECTIONS = [
   { id: 'overview', index: '00', title: 'Overview' },
   { id: 'create-session', index: '01', title: 'Create Session' },
   { id: 'active-sessions', index: '02', title: 'Sessions' },
-  { id: 'recordings', index: '03', title: 'Recordings' },
+  { id: 'workspaces', index: '03', title: 'Workspaces' },
+  { id: 'recordings', index: '04', title: 'Recordings' },
 ] as const
 
 const CREATE_LABELS = ['Create', 'Creating…'] as const
@@ -535,6 +538,10 @@ export function Dashboard() {
             }}
           />
 
+          <div className="mb-4">
+            <EnvironmentDefaultsSection />
+          </div>
+
           <form
             className="space-y-4"
             onSubmit={(e) => {
@@ -1000,6 +1007,10 @@ export function Dashboard() {
 
         <HatchDivider />
 
+        <WorkspacesSection />
+
+        <HatchDivider />
+
         <div
           className="space-y-3"
           onDragOver={handleCastDragOver}
@@ -1024,7 +1035,7 @@ export function Dashboard() {
 
           <FrameReveal
             id="recordings"
-            label="FRAME 03 · RECORDINGS & REPLAY"
+            label="FRAME 04 · RECORDINGS & REPLAY"
             delayMs={320}
             className={castDragging ? 'bg-[var(--bg-subtle)]' : ''}
           >

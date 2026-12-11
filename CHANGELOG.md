@@ -4,6 +4,18 @@ All notable changes to **zelcage** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-12
+
+### Added
+- **Configurable sandbox `PATH` & shared RW output directory**: Added CLI flags (`--default-path`, `--shared-dir`, `--shared-dir-enabled`), runtime in-memory `GET/PUT /api/settings/environment`, per-session `SandboxPolicy` overrides (with MCP ceiling enforcement), safe parent-prefix RO mounting for versioned toolchains (`nvm`/`pyenv`/`conda`), and Dashboard **Environment Defaults** panel.
+- **Workspaces lifecycle & file inspector**: Added `GET /api/workspaces`, `GET /api/workspaces/{name}/tree`, `GET /api/workspaces/{name}/file` (UTF-8 preview up to 256 KiB), `GET /api/workspaces/{name}/download` (zero-buffering stream), and `DELETE /api/workspaces/{name}` (409 guard for active sessions), plus Dashboard **Workspaces** table and inspector dialog.
+- **Sliding-window `.cast` ring recorder**: Partitioned `max_recording_bytes` into 4 rolling segments with O(1) oldest-segment unlink, `vt100` keyframe restoration at segment boundaries, and timestamp rebasing from `0.000` so long sessions always retain the latest replay window.
+- **GitHub Actions Trusted Publishing (OIDC)**: Added `publish-crates` job to `.github/workflows/release.yml` using `rust-lang/crates-io-auth-action@v1`.
+
+### Changed
+- **Sandbox `~` (`$HOME`) bound to session workspace**: `$HOME` inside each sandbox now points directly to `spec.workspace`; Zellij config/cache/permissions and shell hooks are isolated under `/run/zelcage-meta` (`XDG_CONFIG_HOME` / `XDG_CACHE_HOME` / `ZDOTDIR` / `ZELCAGE_BASHRC`) so zero dotfiles clutter the workspace.
+- **`drafting-ui` `RulerNav` compliance**: Kept left vertical ruler (`data-side="left"`) clear of `max-w-6xl` (`>= 1400px` with non-overlapping absolute hover labels), added `scroll-margin-top`, `rAF` scroll-spy, bottom-of-page clamp, and `scrollend` click-to-jump lock covering `00 Overview` through `04 Recordings`.
+
 ## [0.2.2] - 2026-12-09
 
 ### Added
@@ -58,6 +70,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial release: Linux sandbox (`systemd-run --user --scope` cgroup v2 + `bwrap` + Landlock LSM), headless `zellij-bridge-plugin` (`wasm32-wasip1`), pure-Rust `term-render` (PNG/WebP + text preview), bounded Wait engine, SQLite keyset-paginated registry, Bearer/OAuth2 JWT auth, and React 19 + `xterm.js` co-viewing terminal.
 
+[0.2.3]: https://github.com/Ky1eYang/zelcage/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Ky1eYang/zelcage/releases/tag/v0.2.2
 [0.2.1]: https://github.com/Ky1eYang/zelcage/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Ky1eYang/zelcage/releases/tag/v0.2.0

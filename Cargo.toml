@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -15,9 +15,9 @@ publish = true
 
 [workspace.dependencies]
 # internal
-protocol = { package = "zelcage-protocol", version = "0.2.2", path = "crates/protocol", default-features = false }
-sandbox-runner = { package = "zelcage-sandbox-runner", version = "0.2.2", path = "crates/sandbox-runner" }
-term-render = { package = "zelcage-term-render", version = "0.2.2", path = "crates/term-render" }
+protocol = { package = "zelcage-protocol", version = "0.2.3", path = "crates/protocol", default-features = false }
+sandbox-runner = { package = "zelcage-sandbox-runner", version = "0.2.3", path = "crates/sandbox-runner" }
+term-render = { package = "zelcage-term-render", version = "0.2.3", path = "crates/term-render" }
 
 # serde / schema
 serde = { version = "1.0.230", features = ["derive", "rc"] }

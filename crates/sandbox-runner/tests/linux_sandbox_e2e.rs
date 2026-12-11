@@ -98,6 +98,9 @@ async fn test_filesystem_isolation() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn sandbox");
@@ -159,6 +162,9 @@ async fn test_network_isolation() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn sandbox");
@@ -211,6 +217,9 @@ async fn test_cross_session_isolation() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .unwrap();
@@ -226,6 +235,9 @@ async fn test_cross_session_isolation() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .unwrap();
@@ -287,6 +299,9 @@ async fn test_cgroup_limits() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .unwrap();
@@ -372,6 +387,9 @@ async fn test_destroy_cleans_orphans() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .unwrap();
@@ -473,6 +491,9 @@ async fn test_restricted_egress_isolation() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn restricted_egress sandbox");
@@ -540,6 +561,9 @@ async fn assert_session_gbk_roundtrip(runner: &SandboxRunner, ws_gbk: &std::path
                 rows: 40,
             },
             encoding: "gbk".to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn gbk sandbox");
@@ -579,6 +603,7 @@ async fn assert_session_gbk_roundtrip(runner: &SandboxRunner, ws_gbk: &std::path
     handle_gbk.destroy().await.unwrap();
 }
 
+#[allow(clippy::too_many_lines)]
 async fn assert_dynamic_hotswitch_and_sigint(runner: &SandboxRunner, ws_dyn: &std::path::Path) {
     let id_dyn = SessionId::parse(&uuid::Uuid::now_v7().simple().to_string()).unwrap();
     let mut handle_dyn = runner
@@ -593,6 +618,9 @@ async fn assert_dynamic_hotswitch_and_sigint(runner: &SandboxRunner, ws_dyn: &st
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn utf-8 sandbox");
@@ -731,6 +759,9 @@ async fn test_restricted_egress_zero_exposure() {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         })
         .await
         .expect("spawn zero-exposure restricted_egress sandbox");

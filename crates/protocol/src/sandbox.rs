@@ -8,6 +8,47 @@ use crate::{SessionId, ValidationError, check_range};
 pub const MAX_LOOPBACK_PORTS: usize = 64;
 /// Maximum number of deny CIDR entries allowed per session.
 pub const MAX_DENY_CIDRS: usize = 64;
+/// Maximum number of extra read-only host tool `PATH` directories per session.
+pub const MAX_EXTRA_PATHS: usize = 16;
+/// Maximum byte length of a single configured path entry.
+pub const MAX_PATH_ENTRY_LEN: usize = 512;
+
+/// Validates a single configured host directory path (for `extra_paths` or `shared_dir`).
+pub fn validate_host_path_entry(field: &'static str, raw: &str) -> Result<(), ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::new(field, "path entry must not be empty"));
+    }
+    if trimmed.len() > MAX_PATH_ENTRY_LEN {
+        return Err(ValidationError::new(
+            field,
+            format!("path exceeds {MAX_PATH_ENTRY_LEN} bytes"),
+        ));
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return Err(ValidationError::new(
+            field,
+            "path must not contain NUL, colon, or newline characters",
+        ));
+    }
+    if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) {
+        return Err(ValidationError::new(
+            field,
+            format!("path `{trimmed}` must be absolute or start with `~/`"),
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(ValidationError::new(
+            field,
+            format!("path `{trimmed}` must not contain `..` segments"),
+        ));
+    }
+    Ok(())
+}
 
 /// Built-in non-public IPv4 and IPv6 ranges denied by default in `restricted_egress` mode.
 pub const DEFAULT_DENY_CIDRS: &[&str] = &[
@@ -233,6 +274,12 @@ pub struct SandboxPolicy {
     /// Egress allow/deny rules applied when `network_mode` resolves to `restricted_egress`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_policy: Option<EgressPolicy>,
+    /// Optional per-session override of extra read-only host tool directories added to `PATH` (at most 16 entries). When omitted, inherits gateway environment defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_paths: Option<Vec<String>>,
+    /// Optional per-session toggle for mounting the gateway's read-write shared output directory at `/shared`. When omitted, inherits gateway environment defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_dir_enabled: Option<bool>,
 }
 
 const fn d_memory() -> u32 {
@@ -257,6 +304,8 @@ impl Default for SandboxPolicy {
             network_enabled: d_network(),
             network_mode: None,
             egress_policy: None,
+            extra_paths: None,
+            shared_dir_enabled: None,
         }
     }
 }
@@ -276,13 +325,24 @@ impl SandboxPolicy {
         self.egress_policy.clone().unwrap_or_default()
     }
 
-    /// Validates numeric cgroup limits and optional [`EgressPolicy`].
+    /// Validates numeric cgroup limits, optional [`EgressPolicy`], and optional `extra_paths`.
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_range("memory_max_mb", self.memory_max_mb, 128, 1 << 20)?;
         check_range("cpu_quota_percent", self.cpu_quota_percent, 10, 100 * 1024)?;
         check_range("tasks_max", self.tasks_max, 16, 1 << 16)?;
         if let Some(egress) = &self.egress_policy {
             egress.validate()?;
+        }
+        if let Some(paths) = &self.extra_paths {
+            if paths.len() > MAX_EXTRA_PATHS {
+                return Err(ValidationError::new(
+                    "extra_paths",
+                    format!("at most {MAX_EXTRA_PATHS} entries allowed"),
+                ));
+            }
+            for p in paths {
+                validate_host_path_entry("extra_paths", p)?;
+            }
         }
         Ok(())
     }
@@ -350,6 +410,54 @@ pub struct UpdateSessionNetworkInput {
 impl UpdateSessionNetworkInput {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.egress_policy.validate()
+    }
+}
+
+/// Runtime (in-memory) gateway default sandbox environment returned by `GET/PUT /api/settings/environment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EnvironmentDefaultsView {
+    /// Extra host tool directories mounted read-only and appended to sandbox `PATH` by default.
+    pub extra_paths: Vec<String>,
+    /// Whether the shared read-write output directory is mounted into new sessions by default.
+    pub shared_dir_enabled: bool,
+    /// Host path of the shared read-write output directory (defaults to `<workspace-root>/shared`).
+    pub shared_dir: String,
+    /// Fixed in-sandbox mount path for the shared directory (`/shared`, exported as `ZELCAGE_SHARED`).
+    pub shared_dir_mount: String,
+}
+
+/// Request payload for `PUT /api/settings/environment` (in-memory runtime update; resets on restart).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdateEnvironmentDefaultsInput {
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
+    #[serde(default)]
+    pub shared_dir_enabled: bool,
+    /// Optional custom host path for the shared output directory (empty/omitted keeps default `<workspace-root>/shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_dir: Option<String>,
+}
+
+impl UpdateEnvironmentDefaultsInput {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.extra_paths.len() > MAX_EXTRA_PATHS {
+            return Err(ValidationError::new(
+                "extra_paths",
+                format!("at most {MAX_EXTRA_PATHS} entries allowed"),
+            ));
+        }
+        for p in &self.extra_paths {
+            validate_host_path_entry("extra_paths", p)?;
+        }
+        if let Some(shared) = &self.shared_dir {
+            let trimmed = shared.trim();
+            if !trimmed.is_empty() {
+                validate_host_path_entry("shared_dir", trimmed)?;
+            }
+        }
+        Ok(())
     }
 }
 

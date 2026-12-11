@@ -8,8 +8,8 @@ use protocol::{SandboxPolicy, SessionId};
 
 use crate::config::RunnerConfig;
 use crate::paths::{
-    SANDBOX_HOME, SANDBOX_INIT, SANDBOX_PLUGIN, SANDBOX_ZC_ENC, SANDBOX_ZC_SHELL, SANDBOX_ZELLIJ,
-    SessionPaths,
+    SANDBOX_INIT, SANDBOX_META, SANDBOX_PLUGIN, SANDBOX_SHARED, SANDBOX_ZC_ENC, SANDBOX_ZC_SHELL,
+    SANDBOX_ZELLIJ, SessionPaths,
 };
 use crate::{Result, SandboxError};
 
@@ -43,13 +43,19 @@ const USR_MERGE_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib64"];
 #[derive(Debug, Clone)]
 pub struct SandboxSpec {
     pub session_id: SessionId,
-    /// Canonical, validated host workspace path.
+    /// Canonical, validated host workspace path (also bound as `$HOME` inside the sandbox).
     pub workspace: PathBuf,
     pub policy: SandboxPolicy,
     /// Initial viewport, enforced by the anchor client's PTY size.
     pub size: crate::anchor::TermSize,
     /// Canonical default terminal character encoding for panes in this session (e.g. `"utf-8"` or `"gbk"`).
     pub encoding: String,
+    /// Canonical host tool directories prepended to sandbox `PATH`.
+    pub extra_path_entries: Vec<PathBuf>,
+    /// Canonical host directories mounted read-only (`--ro-bind` + Landlock RO) to back `extra_path_entries`.
+    pub extra_ro_mounts: Vec<PathBuf>,
+    /// Optional canonical host directory mounted read-write at `/shared` (`$ZELCAGE_SHARED`).
+    pub shared_dir: Option<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -255,6 +261,144 @@ pub fn check_workspace_policy(cfg: &RunnerConfig, canon: &Path) -> Result<()> {
     check_workspace_policy_with_root(cfg, canon, None)
 }
 
+/// Validates and resolves configured extra read-only host tool `PATH` directories.
+/// Returns `(path_entries, ro_mounts)` where `ro_mounts` safely promotes `.../bin`
+/// versioned toolchain prefixes (e.g. `~/.nvm/versions/node/v22/bin` -> `~/.nvm/versions/node/v22`
+/// when a sibling `lib/` directory exists and the parent is not a broad/system/sensitive dir).
+pub async fn resolve_extra_paths(
+    cfg: &RunnerConfig,
+    raw_paths: &[String],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if raw_paths.len() > protocol::MAX_EXTRA_PATHS {
+        return Err(SandboxError::Config(format!(
+            "at most {} extra PATH entries allowed",
+            protocol::MAX_EXTRA_PATHS
+        )));
+    }
+    let host_home = match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(h) => Some(tokio::fs::canonicalize(&h).await.unwrap_or(h)),
+        None => None,
+    };
+    let state_root = tokio::fs::canonicalize(&cfg.state_root)
+        .await
+        .unwrap_or_else(|_| cfg.state_root.clone());
+    let ws_root = tokio::fs::canonicalize(&cfg.workspace_root)
+        .await
+        .unwrap_or_else(|_| cfg.workspace_root.clone());
+
+    let mut path_entries: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
+    let mut ro_mounts: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
+
+    for raw in raw_paths {
+        protocol::validate_host_path_entry("extra_paths", raw)
+            .map_err(|e| SandboxError::Config(e.to_string()))?;
+        let expanded = expand_tilde(raw.trim())?;
+        let canon = tokio::fs::canonicalize(&expanded).await.map_err(|e| {
+            SandboxError::Config(format!("extra PATH `{raw}` cannot be resolved: {e}"))
+        })?;
+        let meta = tokio::fs::metadata(&canon).await.map_err(|e| {
+            SandboxError::Config(format!("extra PATH `{raw}` metadata failed: {e}"))
+        })?;
+        if !meta.is_dir() {
+            return Err(SandboxError::Config(format!(
+                "extra PATH `{raw}` is not a directory"
+            )));
+        }
+        if is_forbidden_extra_path(cfg, &canon, host_home.as_deref(), &state_root, &ws_root) {
+            return Err(SandboxError::Config(format!(
+                "extra PATH `{raw}` overlaps a protected, system, or workspace directory"
+            )));
+        }
+
+        let mount_root =
+            pick_safe_ro_mount_root(cfg, &canon, host_home.as_deref(), &state_root, &ws_root).await;
+        if !path_entries.contains(&canon) {
+            path_entries.push(canon);
+        }
+        if !ro_mounts.contains(&mount_root) {
+            ro_mounts.push(mount_root);
+        }
+    }
+    Ok((path_entries, ro_mounts))
+}
+
+fn overlaps_denied(cfg: &RunnerConfig, canon: &Path) -> bool {
+    cfg.denied_paths
+        .iter()
+        .any(|d| canon.starts_with(d) || d.starts_with(canon))
+}
+
+fn is_forbidden_extra_path(
+    cfg: &RunnerConfig,
+    canon: &Path,
+    host_home: Option<&Path>,
+    state_root: &Path,
+    ws_root: &Path,
+) -> bool {
+    if canon == Path::new("/") || overlaps_denied(cfg, canon) {
+        return true;
+    }
+    if host_home.is_some_and(|h| canon == h) {
+        return true;
+    }
+    if canon.starts_with(state_root)
+        || state_root.starts_with(canon)
+        || canon.starts_with(ws_root)
+        || ws_root.starts_with(canon)
+    {
+        return true;
+    }
+    for sys_root in ["/etc", "/run", "/tmp", "/proc", "/dev", "/opt/zelcage"] {
+        let p = Path::new(sys_root);
+        if canon.starts_with(p) || p.starts_with(canon) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn pick_safe_ro_mount_root(
+    cfg: &RunnerConfig,
+    canon: &Path,
+    host_home: Option<&Path>,
+    state_root: &Path,
+    ws_root: &Path,
+) -> PathBuf {
+    if canon.file_name() == Some(OsStr::new("bin"))
+        && let Some(parent) = canon.parent()
+    {
+        let too_broad = matches!(
+            parent.to_str(),
+            Some("/" | "/usr" | "/usr/local" | "/opt" | "/home" | "/var")
+        ) || host_home.is_some_and(|h| {
+            parent == h || parent == h.join(".local") || parent == h.join(".cargo")
+        }) || is_forbidden_extra_path(cfg, parent, host_home, state_root, ws_root);
+
+        if !too_broad
+            && tokio::fs::metadata(parent.join("lib"))
+                .await
+                .is_ok_and(|m| m.is_dir())
+        {
+            return parent.to_path_buf();
+        }
+    }
+    canon.to_path_buf()
+}
+
+/// Resolves, creates if absent, canonicalizes, and validates the shared RW output directory.
+/// Defaults to `<workspace_root>/shared` when `raw` is `None` or empty.
+pub async fn resolve_shared_dir(cfg: &RunnerConfig, raw: Option<&str>) -> Result<PathBuf> {
+    let target = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            protocol::validate_host_path_entry("shared_dir", custom)
+                .map_err(|e| SandboxError::Config(e.to_string()))?;
+            expand_tilde(custom)?
+        }
+        None => cfg.workspace_root.join("shared"),
+    };
+    resolve_absolute_workspace(cfg, &target).await
+}
+
 fn check_workspace_policy_with_root(
     cfg: &RunnerConfig,
     canon: &Path,
@@ -406,9 +550,16 @@ pub fn build_argv(
         ],
     );
     push(&mut a, ["--tmpfs", "/home"]);
-    bind(&mut a, "--bind", &paths.home_dir, Path::new(SANDBOX_HOME));
+    bind(&mut a, "--bind", &paths.home_dir, Path::new(SANDBOX_META));
     bind(&mut a, "--bind", &paths.socket_dir, &paths.socket_dir);
+    for ro_mount in &spec.extra_ro_mounts {
+        bind(&mut a, "--ro-bind", ro_mount, ro_mount);
+    }
+    // Mount RW workspace & shared output dir AFTER extra RO mounts so they can never be shadowed RO.
     bind(&mut a, "--bind", &spec.workspace, &spec.workspace);
+    if let Some(shared) = &spec.shared_dir {
+        bind(&mut a, "--bind", shared, Path::new(SANDBOX_SHARED));
+    }
     bind(
         &mut a,
         "--ro-bind",
@@ -437,23 +588,62 @@ pub fn build_argv(
     // Environment: start clean, expose only what the session needs.
     push(&mut a, ["--clearenv"]);
     let socket = paths.socket_dir.as_os_str().to_owned();
-    let env: [(&str, OsString); 10] = [
-        ("HOME", SANDBOX_HOME.into()),
+    let mut path_parts: Vec<OsString> = spec
+        .extra_path_entries
+        .iter()
+        .map(|p| p.as_os_str().to_owned())
+        .collect();
+    if spec.shared_dir.is_some() {
+        path_parts.push(OsString::from(format!("{SANDBOX_SHARED}/bin")));
+    }
+    path_parts.push(OsString::from(
+        "/usr/local/bin:/usr/bin:/bin:/opt/zelcage/bin",
+    ));
+    let mut path_env = OsString::new();
+    for (idx, part) in path_parts.iter().enumerate() {
+        if idx > 0 {
+            path_env.push(":");
+        }
+        path_env.push(part);
+    }
+
+    let env: [(&str, OsString); 14] = [
+        ("HOME", spec.workspace.as_os_str().to_owned()),
         ("USER", "zelcage".into()),
         ("SHELL", cfg.shell.as_os_str().to_owned()),
         ("ZELCAGE_REAL_SHELL", cfg.shell.as_os_str().to_owned()),
         ("ZELCAGE_ENCODING", OsString::from(&spec.encoding)),
-        (
-            "PATH",
-            "/usr/local/bin:/usr/bin:/bin:/opt/zelcage/bin".into(),
-        ),
+        ("PATH", path_env),
         ("TERM", "xterm-256color".into()),
         ("LANG", "C.UTF-8".into()),
         ("ZELLIJ_SOCKET_DIR", socket),
         ("XDG_RUNTIME_DIR", "/tmp".into()),
+        (
+            "XDG_CONFIG_HOME",
+            SessionPaths::sandbox_xdg_config().into_os_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            SessionPaths::sandbox_xdg_cache().into_os_string(),
+        ),
+        ("ZDOTDIR", SANDBOX_META.into()),
+        (
+            "ZELCAGE_BASHRC",
+            SessionPaths::sandbox_bashrc().into_os_string(),
+        ),
     ];
     for (k, v) in env {
         push(&mut a, [OsString::from("--setenv"), k.into(), v]);
+    }
+    if spec.shared_dir.is_some() {
+        push(
+            &mut a,
+            [
+                OsString::from("--setenv"),
+                OsString::from("ZELCAGE_SHARED"),
+                OsString::from(SANDBOX_SHARED),
+            ],
+        );
     }
     push(
         &mut a,
@@ -490,6 +680,12 @@ pub fn build_argv(
     for ro in ["/usr", "/etc", "/opt/zelcage", "/proc"] {
         push(&mut a, ["--ro", ro]);
     }
+    for ro_mount in &spec.extra_ro_mounts {
+        push(
+            &mut a,
+            [OsString::from("--ro"), ro_mount.as_os_str().to_owned()],
+        );
+    }
     for (dir, target) in usr_layout {
         if target.is_none() {
             push(&mut a, [OsString::from("--ro"), dir.into()]);
@@ -498,7 +694,7 @@ pub fn build_argv(
     for rw in [
         Path::new("/dev"),
         Path::new("/tmp"),
-        Path::new(SANDBOX_HOME),
+        Path::new(SANDBOX_META),
     ] {
         push(&mut a, [OsString::from("--rw"), rw.into()]);
     }
@@ -516,6 +712,9 @@ pub fn build_argv(
             spec.workspace.as_os_str().to_owned(),
         ],
     );
+    if spec.shared_dir.is_some() {
+        push(&mut a, ["--rw", SANDBOX_SHARED]);
+    }
     a
 }
 
@@ -563,7 +762,62 @@ mod tests {
                 rows: 40,
             },
             encoding: protocol::DEFAULT_ENCODING.to_owned(),
+            extra_path_entries: Vec::new(),
+            extra_ro_mounts: Vec::new(),
+            shared_dir: None,
         }
+    }
+
+    #[test]
+    fn binds_home_to_workspace_and_mounts_extra_paths_and_shared_dir() {
+        let c = cfg();
+        let mut s = spec(true);
+        s.extra_path_entries = vec!["/home/u/.nvm/v22/bin".into()];
+        s.extra_ro_mounts = vec!["/home/u/.nvm/v22".into()];
+        s.shared_dir = Some("/home/u/.zelcage/shared".into());
+        let paths = SessionPaths::new(&c.state_root, &s.session_id);
+        let a: Vec<String> = build_argv(&c, &s, &paths, &[])
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        // HOME must point directly to the session workspace.
+        let home_idx = a
+            .windows(3)
+            .position(|w| w == ["--setenv", "HOME", "/home/u/proj"]);
+        assert!(
+            home_idx.is_some(),
+            "HOME should be bound to workspace: {a:?}"
+        );
+        // Meta dir carries XDG_CONFIG_HOME and ZELCAGE_BASHRC so workspace stays clean.
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--setenv", "XDG_CONFIG_HOME", "/run/zelcage-meta/.config"])
+        );
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--setenv", "ZELCAGE_BASHRC", "/run/zelcage-meta/.bashrc"])
+        );
+        // Extra tool prefix mounted RO + Landlock RO; PATH includes extra dir and /shared/bin.
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--ro-bind", "/home/u/.nvm/v22", "/home/u/.nvm/v22"])
+        );
+        assert!(a.windows(2).any(|w| w == ["--ro", "/home/u/.nvm/v22"]));
+        let path_val = a
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "PATH")
+            .map_or("", |w| w[2].as_str());
+        assert!(path_val.starts_with("/home/u/.nvm/v22/bin:/shared/bin:"));
+        // Shared output dir mounted RW at /shared + Landlock RW + ZELCAGE_SHARED.
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--bind", "/home/u/.zelcage/shared", "/shared"])
+        );
+        assert!(a.windows(2).any(|w| w == ["--rw", "/shared"]));
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--setenv", "ZELCAGE_SHARED", "/shared"])
+        );
     }
 
     fn argv_str(net: bool) -> Vec<String> {

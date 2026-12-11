@@ -12,8 +12,8 @@ use axum::routing::{any_service, get, post};
 use axum::{Json, Router, middleware};
 use protocol::tools::CreateSessionInput;
 use protocol::{
-    GifExportRequest, RecordingSummary, SessionId, UpdateNetworkDefaultsInput,
-    UpdateSessionNetworkInput,
+    GifExportRequest, RecordingSummary, SessionId, UpdateEnvironmentDefaultsInput,
+    UpdateNetworkDefaultsInput, UpdateSessionNetworkInput,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
@@ -64,6 +64,10 @@ pub fn router(
             "/api/settings/network",
             get(get_network_settings).put(put_network_settings),
         )
+        .route(
+            "/api/settings/environment",
+            get(get_environment_settings).put(put_environment_settings),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/{id}",
@@ -80,6 +84,17 @@ pub fn router(
         )
         .route("/api/recordings/{id}/cast", get(get_recording_cast))
         .route("/api/recordings/{id}/gif", post(export_recording_gif))
+        .route("/api/workspaces", get(list_workspaces_handler))
+        .route(
+            "/api/workspaces/{name}",
+            axum::routing::delete(delete_workspace_handler),
+        )
+        .route("/api/workspaces/{name}/tree", get(workspace_tree_handler))
+        .route("/api/workspaces/{name}/file", get(workspace_file_handler))
+        .route(
+            "/api/workspaces/{name}/download",
+            get(workspace_download_handler),
+        )
         .layer(middleware::from_fn_with_state(
             token.clone(),
             require_bearer,
@@ -252,6 +267,20 @@ async fn put_network_settings(
     }
 }
 
+async fn get_environment_settings(State(s): State<AppState>) -> Response {
+    Json(s.sessions.environment_defaults_view()).into_response()
+}
+
+async fn put_environment_settings(
+    State(s): State<AppState>,
+    Json(input): Json<UpdateEnvironmentDefaultsInput>,
+) -> Response {
+    match s.sessions.update_environment_defaults(&input).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
 async fn get_session_network(State(s): State<AppState>, Path(raw_id): Path<String>) -> Response {
     let Ok(id) = SessionId::parse(&raw_id) else {
         return (StatusCode::BAD_REQUEST, "invalid session id").into_response();
@@ -398,6 +427,132 @@ async fn delete_recording(State(s): State<AppState>, Path(raw_id): Path<String>)
 #[derive(Debug, Serialize)]
 struct ErrBody {
     error: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacePathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+fn all_active_session_workspaces(s: &AppState) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor: Option<SessionId> = None;
+    loop {
+        let page = s
+            .sessions
+            .registry
+            .page(cursor.as_ref(), crate::registry::MAX_PAGE);
+        let count = page.len();
+        for entry in &page {
+            out.push(entry.summary().workspace);
+        }
+        if count < crate::registry::MAX_PAGE {
+            break;
+        }
+        cursor = page.last().map(|e| e.summary().session_id);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    out
+}
+
+async fn list_workspaces_handler(State(s): State<AppState>) -> Response {
+    let ws_root = s.sessions.runner.config().workspace_root.clone();
+    let shared_dir = s.sessions.env_config_snapshot().shared_dir;
+    let active_raw = all_active_session_workspaces(&s);
+    let mut active_counts = std::collections::BTreeMap::new();
+    for raw in active_raw {
+        if let Ok(canon) = tokio::fs::canonicalize(&raw).await {
+            *active_counts.entry(canon).or_insert(0) += 1;
+        }
+    }
+    match crate::workspace::list_workspaces(ws_root, active_counts, shared_dir).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn workspace_tree_handler(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<WorkspacePathQuery>,
+) -> Response {
+    let ws_root = s.sessions.runner.config().workspace_root.clone();
+    match crate::workspace::list_workspace_tree(ws_root, name, q.path).await {
+        Ok(tree) => Json(tree).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn workspace_file_handler(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<WorkspacePathQuery>,
+) -> Response {
+    let ws_root = s.sessions.runner.config().workspace_root.clone();
+    match crate::workspace::preview_workspace_file(ws_root, name, q.path).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn workspace_download_handler(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<WorkspacePathQuery>,
+) -> Response {
+    let ws_root = s.sessions.runner.config().workspace_root.clone();
+    match crate::workspace::open_workspace_download(ws_root, name, q.path).await {
+        Ok((file, filename)) => {
+            let safe_name: String = filename
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let stream = tokio_util::io::ReaderStream::new(file);
+            let mut resp = Response::new(Body::from_stream(stream));
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+            {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        Err(e) => map_http_err(&e),
+    }
+}
+
+async fn delete_workspace_handler(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+    let ws_root = s.sessions.runner.config().workspace_root.clone();
+    let env_cfg = s.sessions.env_config_snapshot();
+    let active_raw = all_active_session_workspaces(&s);
+    let mut active_paths = Vec::with_capacity(active_raw.len() + 1);
+    for raw in active_raw {
+        if let Ok(canon) = tokio::fs::canonicalize(&raw).await {
+            active_paths.push(canon);
+        }
+    }
+    // Protect the configured shared directory while enabled or while any session is active.
+    if (env_cfg.shared_dir_enabled || !active_paths.is_empty())
+        && let Ok(shared_canon) = tokio::fs::canonicalize(&env_cfg.shared_dir).await
+    {
+        active_paths.push(shared_canon);
+    }
+    match crate::workspace::delete_workspace(ws_root, name, active_paths).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => map_http_err(&e),
+    }
 }
 
 fn map_http_err(e: &GatewayError) -> Response {

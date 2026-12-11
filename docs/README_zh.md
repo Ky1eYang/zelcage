@@ -1,6 +1,6 @@
 # zelcage
 
-**面向 Linux 的沙盒化人机协同终端与 MCP / Web 编排平台**（`v0.2.2`）
+**面向 Linux 的沙盒化人机协同终端与 MCP / Web 编排平台**（`v0.2.3`）
 
 [English](../README.md) | [简体中文](README_zh.md) · [路线图 (Roadmap)](ROADMAP.md) · [变更日志](../CHANGELOG.md) · [第三方许可声明](../THIRD_PARTY_NOTICES.md)
 

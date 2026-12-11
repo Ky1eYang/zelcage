@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 
 use protocol::SessionId;
 
-/// `$HOME` inside the sandbox (backed by a per-session host directory).
-pub const SANDBOX_HOME: &str = "/home/zelcage";
+/// Internal per-session metadata directory inside the sandbox (Zellij config,
+/// permissions, and shell hooks) so `$HOME` stays bound cleanly to `spec.workspace`.
+pub const SANDBOX_META: &str = "/run/zelcage-meta";
+/// Shared read-write output directory mount point inside the sandbox (`$ZELCAGE_SHARED`).
+pub const SANDBOX_SHARED: &str = "/shared";
 /// Read-only tool mount point inside the sandbox.
 pub const SANDBOX_OPT: &str = "/opt/zelcage";
 pub const SANDBOX_ZELLIJ: &str = "/opt/zelcage/bin/zellij";
@@ -28,7 +31,7 @@ pub struct SessionPaths {
     /// `ZELLIJ_SOCKET_DIR`; bind-mounted at the *same* path inside the sandbox so
     /// the gateway's zellij CLI and the sandboxed server agree on socket paths.
     pub socket_dir: PathBuf,
-    /// Host directory bind-mounted as [`SANDBOX_HOME`].
+    /// Host directory bind-mounted as [`SANDBOX_META`].
     pub home_dir: PathBuf,
     /// Host directory holding sanitized `/etc` files (not directly exposed as a writable dir).
     pub net_dir: PathBuf,
@@ -76,10 +79,19 @@ impl SessionPaths {
     }
 
     pub fn sandbox_config_file() -> PathBuf {
-        Path::new(SANDBOX_HOME).join(CONFIG_REL)
+        Path::new(SANDBOX_META).join(CONFIG_REL)
     }
     pub fn sandbox_layout_file() -> PathBuf {
-        Path::new(SANDBOX_HOME).join(LAYOUT_REL)
+        Path::new(SANDBOX_META).join(LAYOUT_REL)
+    }
+    pub fn sandbox_xdg_config() -> PathBuf {
+        Path::new(SANDBOX_META).join(".config")
+    }
+    pub fn sandbox_xdg_cache() -> PathBuf {
+        Path::new(SANDBOX_META).join(".cache")
+    }
+    pub fn sandbox_bashrc() -> PathBuf {
+        Path::new(SANDBOX_META).join(".bashrc")
     }
 }
 
